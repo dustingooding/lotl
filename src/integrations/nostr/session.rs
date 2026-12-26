@@ -3,14 +3,16 @@
 use crate::contact_manager::generate_fingerprint;
 use crate::error::{LotlError, Result};
 use crate::integrations::nostr::{
+    envelope,
     identity::{self, NostrIdentityBinding},
     storage,
-    types::{NostrBundleInfo, NostrConfig, NostrDecryptResult, NostrKeys},
-    wire::{self, NostrBundle, NostrMessage},
+    types::{NostrBundleInfo, NostrConfig, NostrDecryptResult, NostrKeys, NostrUnwrapResult},
+    wire::{self, NostrBundle, NostrContent, NostrMessage, NostrSender},
 };
 use crate::Lotl;
 use libsignal_protocol::{IdentityKey, IdentityKeyPair, PreKeySignalMessage};
-use nostr::PublicKey;
+use nostr::{EventId, JsonUtil, PublicKey};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 impl Lotl {
     /// Derives the local Nostr keypair from the Signal private identity key
@@ -79,106 +81,184 @@ impl Lotl {
         self.store_proven_contact(&bundle.identity_key, &bundle.nostr_public_key, alias, config)
     }
 
-    /// Encrypts a message for delivery in a Nostr event
+    /// Encrypts a message and wraps it in an event that hides who sent it
     ///
+    /// Relays see only the recipient, a throwaway author key, and a timestamp moved up to
+    /// [`NOSTR_TIMESTAMP_JITTER`](super::NOSTR_TIMESTAMP_JITTER) into the past.
+    ///
+    /// The envelope is not forward secret: a leaked recipient Nostr key reveals who sent past
+    /// messages. It does not reveal their contents, which the Signal session protects.
+    ///
+    /// # Returns
+    /// Event JSON, ready to publish
+    ///
+    /// # Errors
+    /// Returns an error if the contact's Nostr key is unknown, if there is no session with them,
+    /// or if the message is too long for NIP-44 (about 64 KB)
+    pub async fn wrap_for_nostr(
+        &mut self,
+        fingerprint: &str,
+        plaintext: &[u8],
+        config: &NostrConfig,
+    ) -> Result<String> {
+        let recipient = self.recipient_nostr_key(fingerprint)?;
+        let payload = self.encrypt_for_nostr(fingerprint, plaintext, config).await?;
+        Ok(envelope::seal(&payload, recipient)?.as_json())
+    }
+
+    /// Unwraps a gift-wrap event and decrypts the message inside
+    ///
+    /// The sender is recorded as a contact only after their message decrypts successfully.
+    /// Gift wraps that hold something other than a lotl message for us are not errors, because
+    /// other protocols use the same event kind.
+    ///
+    /// # Errors
+    /// Returns an error if the event is not an authentic gift wrap, if the sender is unknown or
+    /// not who they claim to be, or if decryption fails. A failed event may be tried again.
+    pub async fn unwrap_from_nostr(
+        &mut self,
+        event_json: &str,
+        config: &NostrConfig,
+    ) -> Result<NostrUnwrapResult> {
+        let event = envelope::parse(event_json)?;
+        if self.is_event_processed(&event.id)? {
+            return Ok(NostrUnwrapResult::AlreadyProcessed);
+        }
+
+        let nostr_keys = self.derive_nostr_keypair(config)?;
+        let Some(payload) = envelope::open(&event, &nostr_keys.secret_key) else {
+            return Ok(NostrUnwrapResult::NotLotl);
+        };
+
+        let message = self.decrypt_from_nostr(&payload, config).await?;
+        self.record_processed_event(&event.id)?;
+        Ok(NostrUnwrapResult::Message(message))
+    }
+
     /// Messages that open a session carry proof of the local Nostr key, because the recipient
     /// may never have seen our bundle.
-    pub async fn encrypt_for_nostr(
+    async fn encrypt_for_nostr(
         &mut self,
         fingerprint: &str,
         plaintext: &[u8],
         config: &NostrConfig,
     ) -> Result<Vec<u8>> {
-        let ciphertext = self.encrypt(fingerprint.to_string(), plaintext).await?;
-        let opens_session = PreKeySignalMessage::try_from(ciphertext.as_slice()).is_ok();
-        let binding = opens_session
-            .then(|| NostrIdentityBinding::create(&self.local_identity()?, config))
-            .transpose()?;
+        let content = wire::encode(&NostrContent {
+            sent_at_ms: unix_time()?.as_millis() as u64,
+            plaintext: plaintext.to_vec(),
+        })?;
+        let ciphertext = self.encrypt(fingerprint.to_string(), &content).await?;
 
-        wire::encode(&NostrMessage { binding, ciphertext })
+        let opens_session = PreKeySignalMessage::try_from(ciphertext.as_slice()).is_ok();
+        let sender = if opens_session {
+            NostrSender::Introduced(NostrIdentityBinding::create(&self.local_identity()?, config)?)
+        } else {
+            NostrSender::Known(self.derive_nostr_keypair(config)?.public_key.to_bytes())
+        };
+
+        wire::encode(&NostrMessage { sender, ciphertext })
     }
 
-    /// Decrypts a message received in a Nostr event
-    ///
-    /// The sender is recorded as a contact only after their message decrypts successfully.
-    ///
-    /// # Arguments
-    /// * `sender_nostr_pubkey` - Public key (hex) that authored the event
-    ///
-    /// # Errors
-    /// Returns an error if the event author is unknown or not the proven sender, or if
-    /// decryption fails
-    pub async fn decrypt_from_nostr(
+    async fn decrypt_from_nostr(
         &mut self,
-        sender_nostr_pubkey: &str,
         payload: &[u8],
         config: &NostrConfig,
     ) -> Result<NostrDecryptResult> {
-        let message: NostrMessage = wire::decode(payload)?;
+        let NostrMessage { sender, ciphertext } = wire::decode(payload)?;
 
-        match PreKeySignalMessage::try_from(message.ciphertext.as_slice()) {
-            Ok(prekey_message) => {
-                self.decrypt_session_opening(sender_nostr_pubkey, &message, &prekey_message, config)
-                    .await
+        match (sender, PreKeySignalMessage::try_from(ciphertext.as_slice())) {
+            (NostrSender::Introduced(binding), Ok(prekey_message)) => {
+                self.decrypt_session_opening(&binding, &prekey_message, &ciphertext, config).await
             }
-            Err(_) => self.decrypt_established(sender_nostr_pubkey, &message.ciphertext).await,
+            (NostrSender::Known(nostr_public_key), Err(_)) => {
+                self.decrypt_established(&nostr_public_key, &ciphertext).await
+            }
+            // Without a binding, anyone could open a session in a contact's name
+            (NostrSender::Known(_), Ok(_)) => {
+                Err(LotlError::Crypto("Message is missing its Nostr identity binding".to_string()))
+            }
+            (NostrSender::Introduced(_), Err(_)) => Err(LotlError::Crypto(
+                "Nostr identity binding on a message that does not open a session".to_string(),
+            )),
         }
     }
 
     async fn decrypt_session_opening(
         &mut self,
-        sender_nostr_pubkey: &str,
-        message: &NostrMessage,
+        binding: &NostrIdentityBinding,
         prekey_message: &PreKeySignalMessage,
+        ciphertext: &[u8],
         config: &NostrConfig,
     ) -> Result<NostrDecryptResult> {
         let sender_identity = prekey_message.identity_key();
-        let nostr_public_key = message
-            .binding
-            .as_ref()
-            .ok_or_else(|| {
-                LotlError::Crypto("Message is missing its Nostr identity binding".to_string())
-            })?
-            .verify(sender_identity, config)?;
-        if nostr_public_key.to_hex() != sender_nostr_pubkey {
-            return Err(LotlError::Crypto(
-                "Event author does not match the sender's Nostr identity".to_string(),
-            ));
-        }
+        let nostr_public_key = binding.verify(sender_identity, config)?;
 
         let fingerprint = self.fingerprint_of(sender_identity);
-        let plaintext = self.decrypt(fingerprint.clone(), &message.ciphertext).await?;
+        let content = self.decrypt_content(&fingerprint, ciphertext).await?;
 
         let is_new_contact = self.lookup_contact(&fingerprint)?.is_none();
         self.store_proven_contact(sender_identity, &nostr_public_key, None, config)?;
 
         Ok(NostrDecryptResult {
             fingerprint,
-            plaintext,
+            plaintext: content.plaintext,
             pre_key_consumed: prekey_message.pre_key_id().is_some(),
             is_new_contact,
+            sent_at_ms: content.sent_at_ms,
         })
     }
 
+    /// The claimed key only selects a session. Decryption fails unless that contact sent the
+    /// message, so a false claim is rejected.
     async fn decrypt_established(
         &mut self,
-        sender_nostr_pubkey: &str,
+        claimed_nostr_key: &[u8; 32],
         ciphertext: &[u8],
     ) -> Result<NostrDecryptResult> {
+        let claimed_nostr_key = hex::encode(claimed_nostr_key);
         let fingerprint = {
             let conn = self.connection();
             let conn = conn.lock().unwrap();
-            storage::get_fingerprint_by_nostr_pubkey(&conn, sender_nostr_pubkey)?
+            storage::get_fingerprint_by_nostr_pubkey(&conn, &claimed_nostr_key)?
         }
-        .ok_or_else(|| LotlError::ContactNotFound(sender_nostr_pubkey.to_string()))?;
-        let plaintext = self.decrypt(fingerprint.clone(), ciphertext).await?;
+        .ok_or(LotlError::ContactNotFound(claimed_nostr_key))?;
+        let content = self.decrypt_content(&fingerprint, ciphertext).await?;
 
         Ok(NostrDecryptResult {
             fingerprint,
-            plaintext,
+            plaintext: content.plaintext,
             pre_key_consumed: false,
             is_new_contact: false,
+            sent_at_ms: content.sent_at_ms,
         })
+    }
+
+    async fn decrypt_content(
+        &mut self,
+        fingerprint: &str,
+        ciphertext: &[u8],
+    ) -> Result<NostrContent> {
+        wire::decode(&self.decrypt(fingerprint.to_string(), ciphertext).await?)
+    }
+
+    fn recipient_nostr_key(&self, fingerprint: &str) -> Result<PublicKey> {
+        let nostr_pubkey = self.get_peer_nostr_pubkey(fingerprint)?.ok_or_else(|| {
+            LotlError::KeyNotFound(format!("No Nostr key known for contact {}", fingerprint))
+        })?;
+        PublicKey::from_hex(nostr_pubkey)
+            .map_err(|e| LotlError::Crypto(format!("Invalid stored Nostr key: {}", e)))
+    }
+
+    fn is_event_processed(&self, event_id: &EventId) -> Result<bool> {
+        let conn = self.connection();
+        let conn = conn.lock().unwrap();
+        storage::is_event_processed(&conn, &event_id.to_hex())
+    }
+
+    fn record_processed_event(&self, event_id: &EventId) -> Result<()> {
+        let conn = self.connection();
+        let conn = conn.lock().unwrap();
+        storage::record_processed_event(&conn, &event_id.to_hex(), unix_time()?.as_secs())
     }
 
     fn store_proven_contact(
@@ -221,6 +301,12 @@ impl Lotl {
     }
 }
 
+fn unix_time() -> Result<Duration> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| LotlError::Crypto(format!("System time error: {}", e)))
+}
+
 struct VerifiedBundle {
     identity_key: IdentityKey,
     nostr_public_key: PublicKey,
@@ -234,5 +320,35 @@ impl VerifiedBundle {
         let nostr_public_key = binding.verify(&identity_key, config)?;
 
         Ok(Self { identity_key, nostr_public_key, prekey_bundle })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+
+    #[tokio::test]
+    async fn sender_cannot_open_a_session_in_a_contacts_name() {
+        let config = NostrConfig::default();
+        let in_memory = || Config { db_path: ":memory:".to_string(), ..Default::default() };
+        let mut alice = Lotl::new(in_memory()).await.unwrap();
+        let mut bob = Lotl::new(in_memory()).await.unwrap();
+        let mut mallory = Lotl::new(in_memory()).await.unwrap();
+        let alice_bundle = alice.generate_nostr_bundle(&config).await.unwrap().bytes;
+        bob.add_contact_from_nostr_bundle(&alice_bundle, None, &config).unwrap();
+        let bob_bundle = bob.generate_nostr_bundle(&config).await.unwrap().bytes;
+        let bob_fingerprint =
+            mallory.process_nostr_bundle(&bob_bundle, None, &config).await.unwrap();
+
+        let alice_key = alice.derive_nostr_keypair(&config).unwrap().public_key;
+        let forged = wire::encode(&NostrMessage {
+            sender: NostrSender::Known(alice_key.to_bytes()),
+            ciphertext: mallory.encrypt(bob_fingerprint, b"it's alice").await.unwrap(),
+        })
+        .unwrap();
+
+        let error = bob.decrypt_from_nostr(&forged, &config).await.err().unwrap();
+        assert!(error.to_string().contains("missing its Nostr identity binding"));
     }
 }

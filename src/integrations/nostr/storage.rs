@@ -7,12 +7,22 @@
 use crate::error::Result;
 #[cfg(feature = "nostr")]
 use rusqlite::Connection;
+#[cfg(feature = "nostr")]
+use std::time::Duration;
+
+/// How long processed event IDs are remembered
+///
+/// Must exceed the time that relays keep redelivering events, which is at least
+/// [`NOSTR_TIMESTAMP_JITTER`](super::NOSTR_TIMESTAMP_JITTER).
+#[cfg(feature = "nostr")]
+const PROCESSED_EVENT_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// Initializes Nostr-specific database tables
 ///
 /// Creates the nostr_identities table with a foreign key relationship
 /// to the contacts table. This ensures Nostr identities are automatically
-/// cleaned up when contacts are deleted.
+/// cleaned up when contacts are deleted. Also creates the
+/// nostr_processed_events table, which detects redelivered events.
 ///
 /// # Arguments
 /// * `conn` - SQLite database connection
@@ -34,6 +44,20 @@ pub fn init_nostr_tables(conn: &Connection) -> Result<()> {
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_nostr_identities_pubkey
          ON nostr_identities(nostr_pubkey)",
+        [],
+    )?;
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS nostr_processed_events (
+            event_id TEXT PRIMARY KEY,
+            processed_at INTEGER NOT NULL
+        )",
+        [],
+    )?;
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_nostr_processed_events_processed_at
+         ON nostr_processed_events(processed_at)",
         [],
     )?;
 
@@ -126,6 +150,33 @@ pub fn get_fingerprint_by_nostr_pubkey(
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Checks whether an event was recorded by [`record_processed_event`]
+#[cfg(feature = "nostr")]
+pub(crate) fn is_event_processed(conn: &Connection, event_id: &str) -> Result<bool> {
+    let mut stmt = conn.prepare("SELECT 1 FROM nostr_processed_events WHERE event_id = ?1")?;
+    Ok(stmt.exists([event_id])?)
+}
+
+/// Remembers a processed event, and forgets those older than the retention period
+///
+/// # Arguments
+/// * `conn` - SQLite database connection
+/// * `event_id` - Nostr event ID (hex encoded)
+/// * `now` - Current Unix time in seconds
+#[cfg(feature = "nostr")]
+pub(crate) fn record_processed_event(conn: &Connection, event_id: &str, now: u64) -> Result<()> {
+    let oldest_kept = now.saturating_sub(PROCESSED_EVENT_RETENTION.as_secs());
+    conn.execute(
+        "DELETE FROM nostr_processed_events WHERE processed_at < ?1",
+        [oldest_kept as i64],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO nostr_processed_events (event_id, processed_at) VALUES (?1, ?2)",
+        rusqlite::params![event_id, now as i64],
+    )?;
+    Ok(())
 }
 
 #[cfg(all(test, feature = "nostr"))]
@@ -289,5 +340,30 @@ mod tests {
 
         let result = store_nostr_identity(&conn, fingerprint2, nostr_pubkey, context);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn processed_event_is_remembered() {
+        let conn = setup_test_db();
+
+        record_processed_event(&conn, "event", 1_000).unwrap();
+        record_processed_event(&conn, "event", 1_001).unwrap();
+
+        assert!(is_event_processed(&conn, "event").unwrap());
+        assert!(!is_event_processed(&conn, "other").unwrap());
+    }
+
+    #[test]
+    fn processed_events_are_forgotten_after_the_retention_period() {
+        let conn = setup_test_db();
+        let retention = PROCESSED_EVENT_RETENTION.as_secs();
+        record_processed_event(&conn, "expired", 1_000).unwrap();
+        record_processed_event(&conn, "recent", 1_001).unwrap();
+
+        record_processed_event(&conn, "new", 1_001 + retention).unwrap();
+
+        assert!(!is_event_processed(&conn, "expired").unwrap());
+        assert!(is_event_processed(&conn, "recent").unwrap());
+        assert!(is_event_processed(&conn, "new").unwrap());
     }
 }

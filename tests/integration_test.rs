@@ -3,5 +3,5 @@
 #[test]
 fn test_library_loads() {
     assert_eq!(lotl::name(), "lotl");
-    assert_eq!(lotl::version(), "0.2.0");
+    assert_eq!(lotl::version(), "0.3.0");
 }

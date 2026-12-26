@@ -1,7 +1,16 @@
 //! Tests for Signal Protocol sessions carried over Nostr
 #![cfg(feature = "nostr")]
 
-use lotl::{Config, Lotl, NostrConfig};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use hkdf::{
+    hmac::{Hmac, Mac},
+    Hkdf,
+};
+use lotl::{Config, Lotl, NostrConfig, NostrDecryptResult, NostrUnwrapResult};
+use nostr::{nips::nip44, Event, EventBuilder, JsonUtil, Keys, Kind, PublicKey, Tag, Timestamp};
+use sha2::Sha256;
+use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -32,17 +41,64 @@ impl Peer {
         self.lotl.process_nostr_bundle(&bundle, None, &self.nostr).await.unwrap()
     }
 
-    async fn encrypt(&mut self, fingerprint: &str, plaintext: &[u8]) -> Vec<u8> {
-        self.lotl.encrypt_for_nostr(fingerprint, plaintext, &self.nostr).await.unwrap()
+    async fn wrap(&mut self, fingerprint: &str, plaintext: &[u8]) -> String {
+        self.lotl.wrap_for_nostr(fingerprint, plaintext, &self.nostr).await.unwrap()
     }
 
-    async fn decrypt(
-        &mut self,
-        author: &str,
-        payload: &[u8],
-    ) -> lotl::error::Result<lotl::NostrDecryptResult> {
-        self.lotl.decrypt_from_nostr(author, payload, &self.nostr).await
+    async fn unwrap(&mut self, event_json: &str) -> lotl::error::Result<NostrUnwrapResult> {
+        self.lotl.unwrap_from_nostr(event_json, &self.nostr).await
     }
+
+    async fn receive(&mut self, event_json: &str) -> NostrDecryptResult {
+        match self.unwrap(event_json).await.unwrap() {
+            NostrUnwrapResult::Message(message) => message,
+            _ => panic!("expected a message"),
+        }
+    }
+}
+
+/// Completes a round trip, so that later messages from `alice` no longer open a session
+async fn establish_session(alice: &mut Peer, bob: &mut Peer) -> String {
+    let bob_fingerprint = alice.connect_to(bob).await;
+    let opening = alice.wrap(&bob_fingerprint, b"hello").await;
+    let alice_fingerprint = bob.receive(&opening).await.fingerprint;
+    let reply = bob.wrap(&alice_fingerprint, b"hi").await;
+    alice.receive(&reply).await;
+    bob_fingerprint
+}
+
+fn gift_wrap(recipient: &str, content: &[u8]) -> String {
+    let keys = Keys::generate();
+    let recipient = PublicKey::from_hex(recipient).unwrap();
+    let content =
+        nip44::encrypt(keys.secret_key(), &recipient, content, nip44::Version::V2).unwrap();
+    signed_gift_wrap(&keys, recipient, content)
+}
+
+fn signed_gift_wrap(keys: &Keys, recipient: PublicKey, content: String) -> String {
+    EventBuilder::new(Kind::GiftWrap, content, [Tag::public_key(recipient)])
+        .to_event(keys)
+        .unwrap()
+        .as_json()
+}
+
+/// NIP-44 payload with a valid MAC but no room for the mandatory length prefix
+fn authenticated_empty_nip44(keys: &Keys, recipient: &PublicKey) -> String {
+    let conversation_key = nip44::v2::ConversationKey::derive(keys.secret_key(), recipient);
+    let nonce = [7u8; 32];
+    let mut message_keys = [0u8; 76];
+    Hkdf::<Sha256>::from_prk(conversation_key.as_bytes())
+        .unwrap()
+        .expand(&nonce, &mut message_keys)
+        .unwrap();
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&message_keys[44..]).unwrap();
+    mac.update(&nonce);
+
+    STANDARD.encode([&[2u8][..], &nonce, &mac.finalize().into_bytes()].concat())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
 }
 
 #[tokio::test]
@@ -61,47 +117,227 @@ async fn strangers_can_hold_a_conversation() -> TestResult {
     let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
     let bob_fingerprint = alice.connect_to(&mut bob).await;
 
-    let opening = alice.encrypt(&bob_fingerprint, b"hello").await;
-    let received = bob.decrypt(&alice.pubkey, &opening).await?;
+    let opening = alice.wrap(&bob_fingerprint, b"hello").await;
+    let received = bob.receive(&opening).await;
     assert_eq!(received.plaintext, b"hello");
     assert!(received.is_new_contact);
     assert!(received.pre_key_consumed);
     assert_eq!(received.fingerprint, alice.lotl.get_fingerprint()?);
+    assert_eq!(bob.lotl.get_peer_nostr_pubkey(&received.fingerprint)?, Some(alice.pubkey.clone()));
 
-    let reply = bob.encrypt(&received.fingerprint, b"hi").await;
-    let received = alice.decrypt(&bob.pubkey, &reply).await?;
+    let reply = bob.wrap(&received.fingerprint, b"hi").await;
+    let received = alice.receive(&reply).await;
     assert_eq!(received.plaintext, b"hi");
+    assert_eq!(received.fingerprint, bob_fingerprint);
     assert!(!received.is_new_contact);
 
-    let followup = alice.encrypt(&bob_fingerprint, b"how are you?").await;
-    let received = bob.decrypt(&alice.pubkey, &followup).await?;
+    let followup = alice.wrap(&bob_fingerprint, b"how are you?").await;
+    let received = bob.receive(&followup).await;
     assert_eq!(received.plaintext, b"how are you?");
     assert!(!received.pre_key_consumed);
     Ok(())
 }
 
 #[tokio::test]
-async fn message_republished_by_another_author_is_rejected() -> TestResult {
-    let (mut alice, mut bob, mallory) = (Peer::new().await, Peer::new().await, Peer::new().await);
+async fn event_reveals_only_the_recipient() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
     let bob_fingerprint = alice.connect_to(&mut bob).await;
-    let opening = alice.encrypt(&bob_fingerprint, b"hello").await;
+    let mut authors = HashSet::new();
 
-    assert!(bob.decrypt(&mallory.pubkey, &opening).await.is_err());
+    for _ in 0..3 {
+        let json = alice.wrap(&bob_fingerprint, b"hello").await;
+        let event = Event::from_json(&json)?;
+        event.verify()?;
 
-    assert!(bob.lotl.list_contacts()?.is_empty());
-    assert_eq!(bob.decrypt(&alice.pubkey, &opening).await?.plaintext, b"hello");
+        assert!(!json.contains(&alice.pubkey));
+        assert_eq!(event.kind, Kind::GiftWrap);
+        assert_eq!(event.tags.len(), 1);
+        assert_eq!(event.tags[0].as_slice(), ["p", bob.pubkey.as_str()]);
+        assert!(authors.insert(event.pubkey), "throwaway key was reused");
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn undecryptable_message_does_not_create_a_contact() -> TestResult {
+async fn recipients_nostr_key_alone_does_not_reveal_the_message() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
+    let bob_fingerprint = alice.connect_to(&mut bob).await;
+    let plaintext = b"meet at the bridge";
+    let event = Event::from_json(alice.wrap(&bob_fingerprint, plaintext).await)?;
+
+    let bob_secret = bob.lotl.derive_nostr_keypair(&bob.nostr)?.secret_key;
+    let inside = nip44::decrypt_to_bytes(&bob_secret, &event.pubkey, &event.content)?;
+
+    assert!(!inside.windows(plaintext.len()).any(|window| window == plaintext));
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_send_time_is_visible_only_to_the_recipient() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
+    let bob_fingerprint = alice.connect_to(&mut bob).await;
+    let mut public_times = HashSet::new();
+
+    for _ in 0..5 {
+        let before = now_ms();
+        let json = alice.wrap(&bob_fingerprint, b"hello").await;
+        let after = now_ms();
+
+        let created_at = Event::from_json(&json)?.created_at.as_u64();
+        assert!(created_at <= after / 1000);
+        assert!(created_at + lotl::NOSTR_TIMESTAMP_JITTER.as_secs() >= before / 1000);
+        public_times.insert(created_at);
+
+        let sent_at_ms = bob.receive(&json).await.sent_at_ms;
+        assert!((before..=after).contains(&sent_at_ms));
+    }
+
+    assert!(public_times.len() > 1, "public timestamps were not randomized");
+    Ok(())
+}
+
+#[tokio::test]
+async fn redelivered_event_is_reported_as_already_processed() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
+    let bob_fingerprint = alice.connect_to(&mut bob).await;
+    let event = alice.wrap(&bob_fingerprint, b"hello").await;
+    bob.receive(&event).await;
+
+    assert!(matches!(bob.unwrap(&event).await?, NostrUnwrapResult::AlreadyProcessed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn processed_events_are_remembered_after_a_restart() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
+    let bob_fingerprint = alice.connect_to(&mut bob).await;
+    let event = alice.wrap(&bob_fingerprint, b"hello").await;
+    bob.receive(&event).await;
+
+    let config = bob.lotl.config().clone();
+    bob.lotl = Lotl::new(config).await?;
+
+    assert!(matches!(bob.unwrap(&event).await?, NostrUnwrapResult::AlreadyProcessed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn event_that_failed_can_be_processed_later() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
+    let bob_fingerprint = establish_session(&mut alice, &mut bob).await;
+    let event = alice.wrap(&bob_fingerprint, b"are you there?").await;
+    bob.lotl.connection().lock().unwrap().execute("DELETE FROM nostr_identities", [])?;
+    assert!(bob.unwrap(&event).await.is_err());
+
+    let alice_bundle = alice.bundle().await;
+    bob.lotl.add_contact_from_nostr_bundle(&alice_bundle, None, &bob.nostr)?;
+
+    assert_eq!(bob.receive(&event).await.plaintext, b"are you there?");
+    Ok(())
+}
+
+#[tokio::test]
+async fn contact_cannot_claim_to_be_another_contact() -> TestResult {
+    let (mut alice, mut bob, mut mallory) =
+        (Peer::new().await, Peer::new().await, Peer::new().await);
+    establish_session(&mut alice, &mut bob).await;
+    let bob_fingerprint = establish_session(&mut mallory, &mut bob).await;
+    let event = Event::from_json(mallory.wrap(&bob_fingerprint, b"it's alice").await)?;
+    let bob_secret = bob.lotl.derive_nostr_keypair(&bob.nostr)?.secret_key;
+    let mut payload = nip44::decrypt_to_bytes(&bob_secret, &event.pubkey, &event.content)?;
+
+    let mallory_key = PublicKey::from_hex(&mallory.pubkey)?.to_bytes();
+    let position = payload.windows(32).position(|window| window == mallory_key).unwrap();
+    payload[position..position + 32]
+        .copy_from_slice(&PublicKey::from_hex(&alice.pubkey)?.to_bytes());
+
+    assert!(bob.unwrap(&gift_wrap(&bob.pubkey.clone(), &payload)).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn events_can_arrive_out_of_order() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
+    let bob_fingerprint = alice.connect_to(&mut bob).await;
+    let first = alice.wrap(&bob_fingerprint, b"first").await;
+    let second = alice.wrap(&bob_fingerprint, b"second").await;
+
+    assert_eq!(bob.receive(&second).await.plaintext, b"second");
+    assert_eq!(bob.receive(&first).await.plaintext, b"first");
+    Ok(())
+}
+
+#[tokio::test]
+async fn gift_wraps_from_other_protocols_are_not_errors() -> TestResult {
+    let mut alice = Peer::new().await;
+    let keys = Keys::generate();
+    let undecryptable = EventBuilder::new(Kind::GiftWrap, "v2:not-nip44", []).to_event(&keys)?;
+
+    for event in [gift_wrap(&alice.pubkey, br#"{"kind":13}"#), undecryptable.as_json()] {
+        assert!(matches!(alice.unwrap(&event).await?, NostrUnwrapResult::NotLotl));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn truncated_nip44_with_a_valid_mac_does_not_panic() -> TestResult {
+    let mut alice = Peer::new().await;
+    let keys = Keys::generate();
+    let recipient = PublicKey::from_hex(&alice.pubkey)?;
+    let content = authenticated_empty_nip44(&keys, &recipient);
+
+    let event = signed_gift_wrap(&keys, recipient, content);
+
+    assert!(matches!(alice.unwrap(&event).await?, NostrUnwrapResult::NotLotl));
+    Ok(())
+}
+
+#[tokio::test]
+async fn message_for_someone_else_is_not_ours() -> TestResult {
     let (mut alice, mut bob, mut carol) = (Peer::new().await, Peer::new().await, Peer::new().await);
     let bob_fingerprint = alice.connect_to(&mut bob).await;
-    let for_bob = alice.encrypt(&bob_fingerprint, b"hello").await;
+    let for_bob = alice.wrap(&bob_fingerprint, b"hello").await;
 
-    assert!(carol.decrypt(&alice.pubkey, &for_bob).await.is_err());
+    assert!(matches!(carol.unwrap(&for_bob).await?, NostrUnwrapResult::NotLotl));
 
     assert!(carol.lotl.list_contacts()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn tampered_event_is_rejected_and_the_original_still_decrypts() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
+    let bob_fingerprint = alice.connect_to(&mut bob).await;
+    let json = alice.wrap(&bob_fingerprint, b"hello").await;
+    let mut tampered = Event::from_json(&json)?;
+    tampered.created_at = Timestamp::from(tampered.created_at.as_u64() - 1);
+
+    assert!(bob.unwrap(&tampered.as_json()).await.is_err());
+
+    assert_eq!(bob.receive(&json).await.plaintext, b"hello");
+    Ok(())
+}
+
+#[tokio::test]
+async fn events_of_other_kinds_are_rejected() -> TestResult {
+    let mut alice = Peer::new().await;
+    let event = EventBuilder::new(Kind::TextNote, "hello", []).to_event(&Keys::generate())?;
+
+    assert!(alice.unwrap(&event.as_json()).await.is_err());
+    assert!(alice.unwrap("not json").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrapping_without_a_known_nostr_key_fails() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
+    assert!(alice.lotl.wrap_for_nostr("stranger", b"hello", &alice.nostr).await.is_err());
+
+    let bundle = bob.lotl.generate_prekey_bundle().await?;
+    let bob_fingerprint = bob.lotl.get_fingerprint()?;
+    alice.lotl.process_prekey_bundle(bob_fingerprint.clone(), &bundle).await?;
+
+    assert!(alice.lotl.wrap_for_nostr(&bob_fingerprint, b"hello", &alice.nostr).await.is_err());
     Ok(())
 }
 
@@ -122,7 +358,8 @@ async fn malformed_payloads_are_rejected() -> TestResult {
     let mut alice = Peer::new().await;
 
     for payload in [&b""[..], &[1], &[2, 0, 0], &[1, 255, 255, 255]] {
-        assert!(alice.decrypt("author", payload).await.is_err());
+        let event = gift_wrap(&alice.pubkey, &[&b"lotl"[..], payload].concat());
+        assert!(alice.unwrap(&event).await.is_err());
         assert!(alice.lotl.fingerprint_from_nostr_bundle(payload, &alice.nostr).is_err());
     }
     Ok(())

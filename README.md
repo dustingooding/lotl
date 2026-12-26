@@ -51,6 +51,20 @@ just build-android
 just build-android-release
 ```
 
+## Nostr Transport
+
+With the `nostr` feature, `wrap_for_nostr` returns an event to publish and `unwrap_from_nostr`
+reads one received from a relay.
+
+- **Contents** are protected by the Signal session, which is forward secret.
+- **The sender** is hidden by an envelope: a kind 1059 gift wrap signed by a throwaway key. Relays
+  see the recipient, the approximate size, and a timestamp moved up to 2 days into the past.
+- **Limit:** the envelope is not forward secret. If a recipient's Nostr key leaks, recorded events
+  reveal who sent them, but not what they say.
+
+Subscriptions must reach back `NOSTR_TIMESTAMP_JITTER` further than the last connection. Relays
+therefore deliver some events twice; repeats are reported as `AlreadyProcessed`.
+
 ## Development Workflow
 
 ```bash
