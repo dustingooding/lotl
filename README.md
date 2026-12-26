@@ -18,7 +18,7 @@ Signal Protocol (X3DH + Double Ratchet) session management with plug-in transpor
 
 ### Prerequisites
 
-- Rust 1.89.0 (managed via `mise` or `rustup`)
+- Rust 1.101.0 (managed via `mise` or `rustup`); the minimum supported version is 1.89.0
 - For Android: NDK r26d
 
 ### Developer Setup
