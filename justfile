@@ -9,10 +9,10 @@ default: check
 # Install development dependencies
 setup:
     @echo "Installing development tools..."
-    {{cargo}} install cargo-ndk@4.1.2
-    {{cargo}} install cargo-tarpaulin@0.35.1
-    {{cargo}} install cargo-audit@0.22.0
-    {{cargo}} install cargo-deny@0.19.0
+    {{cargo}} install --locked cargo-ndk@4.1.2
+    {{cargo}} install --locked cargo-tarpaulin@0.35.1
+    {{cargo}} install --locked cargo-audit@0.22.0
+    {{cargo}} install --locked cargo-deny@0.19.0
     pre-commit install
     @echo "Setup complete!"
 
