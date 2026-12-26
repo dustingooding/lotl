@@ -4,9 +4,9 @@
 //! for SQLite with SQLCipher encryption. The connection uses WAL (Write-Ahead
 //! Logging) mode for better performance and concurrency characteristics.
 
-use crate::db_encryption;
+use crate::db_encryption::{self, DbKey};
 use crate::error::{LotlError, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::sync::{Arc, Mutex};
 
 /// Database connection with encryption support
@@ -15,16 +15,29 @@ pub struct DbConnection {
 }
 
 impl DbConnection {
-    /// Creates a new database connection with SQLCipher encryption
+    /// Opens a database using the key stored beside it, creating one on first use
     ///
     /// For in-memory databases (":memory:"), encryption is not applied.
-    /// For file-based databases, a key is automatically generated or retrieved.
     pub fn new(db_path: &str) -> Result<Self> {
+        Self::open(db_path, None)
+    }
+
+    /// Opens a database with the given key, or the key stored beside it when `None`
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if SQLite was built without SQLCipher, rather than silently
+    /// storing private keys unencrypted.
+    pub fn open(db_path: &str, db_key: Option<&DbKey>) -> Result<Self> {
         let connection = Connection::open(db_path).map_err(LotlError::Database)?;
 
         if db_path != ":memory:" {
-            let key = db_encryption::get_or_create_db_key(db_path)
-                .map_err(|e| LotlError::Storage(e.to_string()))?;
+            ensure_sqlcipher_available(&connection)?;
+            let key = match db_key {
+                Some(key) => *key,
+                None => db_encryption::get_or_create_db_key(db_path)
+                    .map_err(|e| LotlError::Storage(e.to_string()))?,
+            };
             connection.pragma_update(None, "key", hex::encode(key)).map_err(LotlError::Database)?;
         }
 
@@ -87,6 +100,16 @@ impl DbConnection {
         let conn = self.connection.lock().unwrap();
         conn.execute("PRAGMA optimize", []).map_err(LotlError::Database)?;
         Ok(())
+    }
+}
+
+fn ensure_sqlcipher_available(connection: &Connection) -> Result<()> {
+    let cipher_version: Option<String> =
+        connection.query_row("PRAGMA cipher_version", [], |row| row.get(0)).optional()?;
+
+    match cipher_version {
+        Some(_) => Ok(()),
+        None => Err(LotlError::Storage("SQLite was built without SQLCipher".to_string())),
     }
 }
 

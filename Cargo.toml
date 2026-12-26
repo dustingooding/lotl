@@ -1,6 +1,6 @@
 [package]
 name = "lotl"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89.0"
 authors = ["lotl contributors"]
@@ -73,10 +73,13 @@ base64 = "0.22"
 # Platform-specific dependencies
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "4.0", features = ["rt-tokio-crypto-rust"] }
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
 
+# Android has no system OpenSSL for SQLCipher to link against
 [target.'cfg(target_os = "android")'.dependencies]
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
 
 [build-dependencies]
 uniffi = { version = "0.28", features = ["build"] }

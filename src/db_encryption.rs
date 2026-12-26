@@ -87,16 +87,22 @@ pub fn retrieve_db_key(db_path: &str) -> Result<DbKey, DbEncryptionError> {
     Ok(key)
 }
 
-/// Gets or creates a database encryption key for the given database path
+/// Gets the encryption key for a database, creating one if none has been stored
+///
+/// An existing key that cannot be read is an error. Replacing it would make the database
+/// permanently unreadable.
 pub fn get_or_create_db_key(db_path: &str) -> Result<DbKey, DbEncryptionError> {
-    match retrieve_db_key(db_path) {
-        Ok(key) => Ok(key),
-        Err(_) => {
-            let key = generate_db_key()?;
-            store_db_key(db_path, &key)?;
-            Ok(key)
-        }
+    let key_path = get_key_file_path(db_path);
+    let key_exists = std::fs::exists(&key_path)
+        .map_err(|e| DbEncryptionError::KeyStorage(format!("Failed to check key file: {}", e)))?;
+
+    if key_exists {
+        return retrieve_db_key(db_path);
     }
+
+    let key = generate_db_key()?;
+    store_db_key(db_path, &key)?;
+    Ok(key)
 }
 
 #[cfg(test)]

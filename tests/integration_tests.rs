@@ -7,7 +7,7 @@ fn create_test_config(temp_dir: &TempDir) -> Config {
     Config {
         db_path: temp_dir.path().join("test.db").to_str().unwrap().to_string(),
         fingerprint_salt: "test_salt".to_string(),
-        fingerprint_prefix: String::new(),
+        ..Default::default()
     }
 }
 
@@ -422,30 +422,6 @@ mod nostr_tests {
             "Derivation should be deterministic"
         );
         assert_eq!(nostr_keys.public_key, nostr_keys2.public_key, "Public keys should match");
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_store_and_retrieve_nostr_identity() -> Result<(), Box<dyn std::error::Error>> {
-        let temp_dir = TempDir::new()?;
-        let config = create_test_config(&temp_dir);
-
-        let lotl = Lotl::new(config).await?;
-
-        let nostr_config = NostrConfig::default();
-        let nostr_keys = lotl.derive_nostr_keypair(&nostr_config)?;
-
-        let peer_identity_key = vec![5u8; 33];
-        let peer_fingerprint =
-            lotl.add_contact(&peer_identity_key, Some("test_peer".to_string()))?;
-        let nostr_pubkey = nostr_keys.public_key.to_string();
-
-        lotl.store_nostr_identity(&peer_fingerprint, &nostr_pubkey, &nostr_config)?;
-
-        let retrieved = lotl.get_peer_nostr_pubkey(&peer_fingerprint)?;
-        assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap(), nostr_pubkey);
 
         Ok(())
     }

@@ -60,8 +60,8 @@ pub fn init_contacts_table(conn: &Connection) -> Result<()> {
 /// Add a new contact to the database
 ///
 /// If a contact with the same fingerprint already exists, this will update
-/// the identity key and last_updated timestamp. The alias is only updated if
-/// provided and different from the existing value.
+/// the identity key and last_updated timestamp. The existing alias is kept
+/// unless a new one is provided.
 ///
 /// # Arguments
 /// * `conn` - SQLite database connection
@@ -96,7 +96,7 @@ pub fn add_contact(
     if let Some(_first_seen) = existing {
         conn.execute(
             "UPDATE contacts
-             SET signal_identity_key = ?1, user_alias = ?2, last_updated = ?3
+             SET signal_identity_key = ?1, user_alias = COALESCE(?2, user_alias), last_updated = ?3
              WHERE fingerprint = ?4",
             rusqlite::params![identity_key, alias, now, &fingerprint],
         )?;
