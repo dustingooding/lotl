@@ -42,6 +42,20 @@ pub struct NostrDecryptResult {
     /// Whether a one-time prekey was used up, so the published bundle is stale
     pub pre_key_consumed: bool,
     pub is_new_contact: bool,
+    /// When the sender says they sent the message, in milliseconds since the Unix epoch
+    ///
+    /// The timestamp on the event itself is randomized, so use this one to order messages.
+    pub sent_at_ms: u64,
+}
+
+/// Outcome of unwrapping a gift-wrap event
+#[cfg(feature = "nostr")]
+pub enum NostrUnwrapResult {
+    Message(NostrDecryptResult),
+    /// Relay delivered an event again whose message was already returned
+    AlreadyProcessed,
+    /// Gift wrap that belongs to another protocol or recipient
+    NotLotl,
 }
 
 /// Nostr keypair derived from Signal Protocol identity

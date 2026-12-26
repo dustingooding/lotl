@@ -13,11 +13,27 @@ pub(crate) struct NostrBundle {
     pub prekey_bundle: Vec<u8>,
 }
 
-/// Signal ciphertext, with proof of the sender's Nostr key when it opens a session
+/// Signal ciphertext, with the sender's claimed identity
 #[derive(Serialize, Deserialize)]
 pub(crate) struct NostrMessage {
-    pub binding: Option<NostrIdentityBinding>,
+    pub sender: NostrSender,
     pub ciphertext: Vec<u8>,
+}
+
+/// Tells the recipient which session decrypts a message
+#[derive(Serialize, Deserialize)]
+pub(crate) enum NostrSender {
+    /// Opens a session, so the recipient may not know the sender's Nostr key yet
+    Introduced(NostrIdentityBinding),
+    /// Nostr public key that the recipient already knows
+    Known([u8; 32]),
+}
+
+/// What the Signal ciphertext protects
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NostrContent {
+    pub sent_at_ms: u64,
+    pub plaintext: Vec<u8>,
 }
 
 pub(crate) fn encode<T: Serialize>(payload: &T) -> Result<Vec<u8>> {
