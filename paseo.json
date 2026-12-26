@@ -1,0 +1,19 @@
+{
+  "worktree": {
+    "setup": "scripts/worktree-setup.sh"
+  },
+  "scripts": {
+    "build": {
+      "command": "mise exec -- just build"
+    },
+    "test": {
+      "command": "mise exec -- just test"
+    },
+    "lint": {
+      "command": "mise exec -- just fmt-check clippy"
+    },
+    "check": {
+      "command": "mise exec -- just check"
+    }
+  }
+}
