@@ -23,6 +23,27 @@ impl Default for NostrConfig {
     }
 }
 
+/// Prekey bundle ready to publish, with the IDs of the keys it contains
+#[cfg(feature = "nostr")]
+#[derive(Debug, Clone)]
+pub struct NostrBundleInfo {
+    pub bytes: Vec<u8>,
+    pub pre_key_id: u32,
+    pub signed_pre_key_id: u32,
+    pub kyber_pre_key_id: u32,
+}
+
+/// Outcome of decrypting a message received over Nostr
+#[cfg(feature = "nostr")]
+pub struct NostrDecryptResult {
+    /// Sender's fingerprint
+    pub fingerprint: String,
+    pub plaintext: Vec<u8>,
+    /// Whether a one-time prekey was used up, so the published bundle is stale
+    pub pre_key_consumed: bool,
+    pub is_new_contact: bool,
+}
+
 /// Nostr keypair derived from Signal Protocol identity
 #[cfg(feature = "nostr")]
 #[derive(Debug)]

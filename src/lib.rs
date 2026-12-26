@@ -69,7 +69,7 @@ pub use crate::types::{
 };
 
 #[cfg(feature = "nostr")]
-pub use crate::integrations::nostr::{NostrConfig, NostrKeys};
+pub use crate::integrations::nostr::{NostrBundleInfo, NostrConfig, NostrDecryptResult, NostrKeys};
 
 /// Main API entry point for lotl
 ///
@@ -126,7 +126,7 @@ impl Lotl {
             return Err(LotlError::InvalidConfig("db_path cannot be empty".to_string()));
         }
 
-        let db_connection = DbConnection::new(&config.db_path)?;
+        let db_connection = DbConnection::open(&config.db_path, config.db_key.as_ref())?;
 
         let mut lotl = Self { db_connection, config, storage: None };
 
@@ -134,6 +134,8 @@ impl Lotl {
         lotl.ensure_identity_initialized().await?;
         lotl.ensure_contacts_table_initialized()?;
         lotl.ensure_message_history_initialized()?;
+        #[cfg(feature = "nostr")]
+        lotl.ensure_nostr_tables_initialized()?;
 
         Ok(lotl)
     }
@@ -209,6 +211,13 @@ impl Lotl {
         let conn = conn.lock().unwrap();
         message_history::init_message_history_tables(&conn)?;
         Ok(())
+    }
+
+    #[cfg(feature = "nostr")]
+    fn ensure_nostr_tables_initialized(&self) -> Result<()> {
+        let conn = self.db_connection.connection();
+        let conn = conn.lock().unwrap();
+        integrations::nostr::init_nostr_tables(&conn)
     }
 
     /// Returns the local identity key
@@ -766,7 +775,7 @@ impl Lotl {
     ///
     /// # Returns
     ///
-    /// The lotl version string embedded in the bundle (e.g., "0.1.0")
+    /// The lotl version string embedded in the bundle (e.g., "0.2.0")
     ///
     /// # Errors
     ///
@@ -779,7 +788,7 @@ impl Lotl {
     /// # fn example(bundle: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     /// let version = Lotl::bundle_version(bundle)?;
     /// // Check if major version matches (semver compatibility)
-    /// if !version.starts_with("0.1.") {
+    /// if !version.starts_with("0.2.") {
     ///     return Err("Incompatible bundle version".into());
     /// }
     /// # Ok(())
@@ -788,78 +797,6 @@ impl Lotl {
     pub fn bundle_version(bundle_bytes: &[u8]) -> Result<String> {
         let bundle: SerializableBundle = bincode::deserialize(bundle_bytes)?;
         Ok(bundle.version)
-    }
-}
-
-#[cfg(feature = "nostr")]
-impl Lotl {
-    /// Derives a Nostr keypair from the local Signal identity
-    ///
-    /// This uses HKDF to deterministically derive Nostr keys from
-    /// the Signal Protocol identity key.
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - Nostr-specific configuration for key derivation
-    ///
-    /// # Returns
-    ///
-    /// A `NostrKeys` struct containing the derived keypair
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if key derivation fails
-    pub fn derive_nostr_keypair(&self, config: &NostrConfig) -> Result<NostrKeys> {
-        let identity_key = self.get_identity_key()?;
-        integrations::nostr::derive_nostr_keypair(&identity_key, config)
-    }
-
-    /// Gets the Nostr public key for a peer by fingerprint
-    ///
-    /// # Arguments
-    ///
-    /// * `fingerprint` - The peer's Signal Protocol fingerprint
-    ///
-    /// # Returns
-    ///
-    /// The Nostr public key if stored, `None` otherwise
-    pub fn get_peer_nostr_pubkey(&self, fingerprint: &str) -> Result<Option<String>> {
-        let conn = self.db_connection.connection();
-        let conn = conn.lock().unwrap();
-
-        integrations::nostr::init_nostr_tables(&conn)?;
-        integrations::nostr::get_nostr_pubkey(&conn, fingerprint)
-    }
-
-    /// Stores a Nostr identity mapping for a peer
-    ///
-    /// # Arguments
-    ///
-    /// * `fingerprint` - The peer's Signal Protocol fingerprint
-    /// * `nostr_pubkey` - The peer's Nostr public key (hex or npub)
-    /// * `config` - Nostr configuration
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if database insertion fails
-    pub fn store_nostr_identity(
-        &self,
-        fingerprint: &str,
-        nostr_pubkey: &str,
-        config: &NostrConfig,
-    ) -> Result<()> {
-        let conn = self.db_connection.connection();
-        let conn = conn.lock().unwrap();
-
-        integrations::nostr::init_nostr_tables(&conn)?;
-        integrations::nostr::store_nostr_identity(
-            &conn,
-            fingerprint,
-            nostr_pubkey,
-            &config.derivation_context,
-        )?;
-
-        Ok(())
     }
 }
 
@@ -884,7 +821,7 @@ mod tests {
 
     #[test]
     fn test_version() {
-        assert_eq!(version(), "0.1.0");
+        assert_eq!(version(), "0.2.0");
     }
 
     #[tokio::test]

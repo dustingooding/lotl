@@ -1,26 +1,19 @@
 //! Nostr protocol integration for lotl
 //!
 //! This module provides Nostr-specific functionality including:
-//! - Identity key derivation from Signal Protocol keys
+//! - Nostr key derivation and proof of ownership
+//! - Sessions and messages carried in Nostr events
 //! - Database storage for Nostr identity mappings
 //! - Configuration types
 
-#[cfg(feature = "nostr")]
 pub mod identity;
-
-#[cfg(feature = "nostr")]
+mod session;
 pub mod storage;
-
-#[cfg(feature = "nostr")]
 pub mod types;
+mod wire;
 
-#[cfg(feature = "nostr")]
-pub use identity::derive_nostr_keypair;
-
-#[cfg(feature = "nostr")]
+pub use identity::{derive_nostr_keypair, NostrIdentityBinding};
 pub use storage::{
     get_fingerprint_by_nostr_pubkey, get_nostr_pubkey, init_nostr_tables, store_nostr_identity,
 };
-
-#[cfg(feature = "nostr")]
-pub use types::{NostrConfig, NostrKeys};
+pub use types::{NostrBundleInfo, NostrConfig, NostrDecryptResult, NostrKeys};
