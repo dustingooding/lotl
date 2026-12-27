@@ -56,11 +56,30 @@ just build-android-release
 With the `nostr` feature, `wrap_for_nostr` returns an event to publish and `unwrap_from_nostr`
 reads one received from a relay.
 
-- **Contents** are protected by the Signal session, which is forward secret.
+- **Contents** are protected by the Signal session, which is forward secret once the recipient has
+  replied (see [Prekey bundles](#prekey-bundles)).
 - **The sender** is hidden by an envelope: a kind 1059 gift wrap signed by a throwaway key. Relays
   see the recipient, the approximate size, and a timestamp moved up to 2 days into the past.
 - **Limit:** the envelope is not forward secret. If a recipient's Nostr key leaks, recorded events
   reveal who sent them, but not what they say.
+
+### Prekey bundles
+
+Everyone who wants to write to a user reads the same published bundle, so `generate_nostr_bundle`
+leaves out the one-time prekey, which only the first of them could use.
+
+- **Trade-off:** messages that a contact sends before receiving a first reply are protected by the
+  signed and Kyber prekeys, and those are kept for about 14 days (7 days in use, 7 days of grace).
+  Someone who steals a device's keys in that time can read the recorded messages. Later messages
+  are forward secret as usual.
+- **Maintenance:** call `perform_key_maintenance` at startup and at least daily. Keys are rotated
+  and deleted only when it runs.
+- **Republishing:** publish a new bundle when maintenance reports a rotated signed or Kyber prekey,
+  or when a received message has `pre_key_consumed` set (its sender used a bundle from lotl 0.3.0).
+- **Limit:** a session opened with a prekey that has since been deleted cannot be read.
+  `unwrap_from_nostr` returns an error, but the sender is not told.
+
+### Subscriptions
 
 Subscriptions must reach back `NOSTR_TIMESTAMP_JITTER` further than the last connection. Relays
 therefore deliver some events twice; repeats are reported as `AlreadyProcessed`.

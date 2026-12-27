@@ -24,11 +24,12 @@ impl Default for NostrConfig {
 }
 
 /// Prekey bundle ready to publish, with the IDs of the keys it contains
+///
+/// It has no one-time prekey, so it stays usable until the signed or Kyber prekey is rotated.
 #[cfg(feature = "nostr")]
 #[derive(Debug, Clone)]
 pub struct NostrBundleInfo {
     pub bytes: Vec<u8>,
-    pub pre_key_id: u32,
     pub signed_pre_key_id: u32,
     pub kyber_pre_key_id: u32,
 }
@@ -39,7 +40,10 @@ pub struct NostrDecryptResult {
     /// Sender's fingerprint
     pub fingerprint: String,
     pub plaintext: Vec<u8>,
-    /// Whether a one-time prekey was used up, so the published bundle is stale
+    /// Whether the sender used a bundle that holds a one-time prekey, which works only once
+    ///
+    /// Only lotl 0.3.0 and older publish such bundles. If this is `true`, publish a new bundle to
+    /// replace it.
     pub pre_key_consumed: bool,
     pub is_new_contact: bool,
     /// When the sender says they sent the message, in milliseconds since the Unix epoch

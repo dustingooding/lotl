@@ -16,7 +16,7 @@ pub const MIN_PRE_KEY_COUNT: usize = 50;
 pub const REPLENISH_COUNT: u32 = 100;
 /// Key rotation interval (7 days in seconds)
 pub const ROTATION_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
-/// Grace period before deleting old keys (7 days in seconds)
+/// How long a key is kept after a newer one replaces it (7 days in seconds)
 pub const GRACE_PERIOD_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Rotates the signed pre-key by generating and storing a new one
@@ -68,7 +68,7 @@ pub async fn signed_pre_key_needs_rotation<S: SignalStorageContainer>(
     Ok(key_age_secs > ROTATION_INTERVAL_SECS)
 }
 
-/// Deletes signed pre-keys older than the grace period
+/// Deletes signed pre-keys that were replaced before the grace period began
 ///
 /// # Arguments
 /// * `storage` - Signal Protocol storage container
@@ -80,17 +80,10 @@ pub async fn cleanup_expired_signed_pre_keys<S: SignalStorageContainer>(
 
     let cutoff = now - (GRACE_PERIOD_SECS * 1000);
 
-    let expired_ids = storage.signed_pre_key_store().get_signed_pre_keys_older_than(cutoff).await?;
+    let old_ids = storage.signed_pre_key_store().get_signed_pre_keys_older_than(cutoff).await?;
 
-    let current_count = storage.signed_pre_key_store().signed_pre_key_count().await;
-    if current_count <= 1 {
-        return Ok(());
-    }
-
-    for id in expired_ids {
-        if storage.signed_pre_key_store().signed_pre_key_count().await > 1 {
-            storage.signed_pre_key_store().delete_signed_pre_key(id).await?;
-        }
+    for id in without_newest(old_ids) {
+        storage.signed_pre_key_store().delete_signed_pre_key(id).await?;
     }
 
     Ok(())
@@ -195,7 +188,7 @@ pub async fn kyber_pre_key_needs_rotation<S: SignalStorageContainer>(
     Ok(key_age_secs > ROTATION_INTERVAL_SECS)
 }
 
-/// Deletes Kyber pre-keys older than the grace period
+/// Deletes Kyber pre-keys that were replaced before the grace period began
 ///
 /// # Arguments
 /// * `storage` - Signal Protocol storage container
@@ -207,20 +200,23 @@ pub async fn cleanup_expired_kyber_pre_keys<S: SignalStorageContainer>(
 
     let cutoff = now - (GRACE_PERIOD_SECS * 1000);
 
-    let expired_ids = storage.kyber_pre_key_store().get_kyber_pre_keys_older_than(cutoff).await?;
+    let old_ids = storage.kyber_pre_key_store().get_kyber_pre_keys_older_than(cutoff).await?;
 
-    let current_count = storage.kyber_pre_key_store().kyber_pre_key_count().await;
-    if current_count <= 1 {
-        return Ok(());
-    }
-
-    for id in expired_ids {
-        if storage.kyber_pre_key_store().kyber_pre_key_count().await > 1 {
-            storage.kyber_pre_key_store().delete_kyber_pre_key(id).await?;
-        }
+    for id in without_newest(old_ids) {
+        storage.kyber_pre_key_store().delete_kyber_pre_key(id).await?;
     }
 
     Ok(())
+}
+
+/// Drops the newest ID from a list of keys created before the grace period
+///
+/// That key was still in use when the grace period began, so peers may have opened sessions with it
+/// since then.
+fn without_newest<Id: Ord>(mut ids: Vec<Id>) -> Vec<Id> {
+    ids.sort();
+    ids.pop();
+    ids
 }
 
 #[cfg(test)]
@@ -234,6 +230,11 @@ mod tests {
     };
     use rusqlite::Connection;
     use std::sync::{Arc, Mutex};
+
+    fn days_ago(days: u64) -> Result<Timestamp, Box<dyn std::error::Error>> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        Ok(Timestamp::from_epoch_millis(now.as_millis() as u64 - days * 24 * 60 * 60 * 1000))
+    }
 
     #[tokio::test]
     async fn test_rotate_signed_pre_key_generates_new_key() -> Result<(), Box<dyn std::error::Error>>
@@ -317,39 +318,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cleanup_expired_signed_pre_keys() -> Result<(), Box<dyn std::error::Error>> {
+    async fn signed_pre_key_is_deleted_a_grace_period_after_its_replacement(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let connection = Arc::new(Mutex::new(Connection::open(":memory:")?));
         let mut storage = SqliteStorage::new(connection).await?;
         storage.initialize()?;
-
         let identity_key_pair = generate_identity_key_pair().await?;
-        storage.identity_store().set_local_identity_key_pair(&identity_key_pair).await?;
-
-        let old_timestamp =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()
-                - (14 * 24 * 60 * 60);
-
         let mut rng = rand::rng();
-        let key_pair = KeyPair::generate(&mut rng);
-        let signature = identity_key_pair
-            .private_key()
-            .calculate_signature(&key_pair.public_key.serialize(), &mut rng)?;
-        let expired_key = SignedPreKeyRecord::new(
-            1.into(),
-            Timestamp::from_epoch_millis(old_timestamp * 1000),
-            &key_pair,
-            &signature,
-        );
-        storage.signed_pre_key_store().save_signed_pre_key(expired_key.id()?, &expired_key).await?;
 
-        let fresh_key = generate_signed_pre_key(&identity_key_pair, 2).await?;
-        storage.signed_pre_key_store().save_signed_pre_key(fresh_key.id()?, &fresh_key).await?;
-
-        assert_eq!(storage.signed_pre_key_store().signed_pre_key_count().await, 2);
+        // Key 2 replaced key 1 ten days ago, and key 3 has just replaced key 2
+        for (id, age_days) in [(1u32, 20), (2, 10), (3, 0)] {
+            let key_pair = KeyPair::generate(&mut rng);
+            let signature = identity_key_pair
+                .private_key()
+                .calculate_signature(&key_pair.public_key.serialize(), &mut rng)?;
+            let record =
+                SignedPreKeyRecord::new(id.into(), days_ago(age_days)?, &key_pair, &signature);
+            storage.signed_pre_key_store().save_signed_pre_key(id.into(), &record).await?;
+        }
 
         cleanup_expired_signed_pre_keys(&mut storage).await?;
 
-        assert_eq!(storage.signed_pre_key_store().signed_pre_key_count().await, 1);
+        let store = storage.signed_pre_key_store();
+        assert!(store.get_signed_pre_key(1.into()).await.is_err());
+        assert!(store.get_signed_pre_key(2.into()).await.is_ok());
+        assert!(store.get_signed_pre_key(3.into()).await.is_ok());
 
         Ok(())
     }
@@ -533,59 +526,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cleanup_expired_kyber_pre_keys() -> Result<(), Box<dyn std::error::Error>> {
+    async fn kyber_pre_key_is_deleted_a_grace_period_after_its_replacement(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let connection = Arc::new(Mutex::new(Connection::open(":memory:")?));
         let mut storage = SqliteStorage::new(connection).await?;
         storage.initialize()?;
-
         let identity_key_pair = generate_identity_key_pair().await?;
-        storage.identity_store().set_local_identity_key_pair(&identity_key_pair).await?;
-
-        // Create an expired Kyber key (14 days old, past grace period)
-        let old_timestamp =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()
-                - (14 * 24 * 60 * 60);
-
         let mut rng = rand::rng();
-        let kyber_keypair1 = kem::KeyPair::generate(kem::KeyType::Kyber1024, &mut rng);
-        let kyber_signature1 = identity_key_pair
-            .private_key()
-            .calculate_signature(&kyber_keypair1.public_key.serialize(), &mut rng)?;
-        let expired_key = KyberPreKeyRecord::new(
-            KyberPreKeyId::from(1u32),
-            Timestamp::from_epoch_millis(old_timestamp * 1000),
-            &kyber_keypair1,
-            &kyber_signature1,
-        );
-        storage
-            .kyber_pre_key_store()
-            .save_kyber_pre_key(KyberPreKeyId::from(1u32), &expired_key)
-            .await?;
 
-        // Create a fresh Kyber key
-        let kyber_keypair2 = kem::KeyPair::generate(kem::KeyType::Kyber1024, &mut rng);
-        let kyber_signature2 = identity_key_pair
-            .private_key()
-            .calculate_signature(&kyber_keypair2.public_key.serialize(), &mut rng)?;
-        let now = std::time::SystemTime::now();
-        let fresh_key = KyberPreKeyRecord::new(
-            KyberPreKeyId::from(2u32),
-            Timestamp::from_epoch_millis(
-                now.duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64
-            ),
-            &kyber_keypair2,
-            &kyber_signature2,
-        );
-        storage
-            .kyber_pre_key_store()
-            .save_kyber_pre_key(KyberPreKeyId::from(2u32), &fresh_key)
-            .await?;
-
-        assert_eq!(storage.kyber_pre_key_store().kyber_pre_key_count().await, 2);
+        // Key 2 replaced key 1 ten days ago, and key 3 has just replaced key 2
+        for (id, age_days) in [(1u32, 20), (2, 10), (3, 0)] {
+            let key_pair = kem::KeyPair::generate(kem::KeyType::Kyber1024, &mut rng);
+            let signature = identity_key_pair
+                .private_key()
+                .calculate_signature(&key_pair.public_key.serialize(), &mut rng)?;
+            let record =
+                KyberPreKeyRecord::new(id.into(), days_ago(age_days)?, &key_pair, &signature);
+            storage.kyber_pre_key_store().save_kyber_pre_key(id.into(), &record).await?;
+        }
 
         cleanup_expired_kyber_pre_keys(&mut storage).await?;
 
-        assert_eq!(storage.kyber_pre_key_store().kyber_pre_key_count().await, 1);
+        let store = storage.kyber_pre_key_store();
+        assert!(store.get_kyber_pre_key(1.into()).await.is_err());
+        assert!(store.get_kyber_pre_key(2.into()).await.is_ok());
+        assert!(store.get_kyber_pre_key(3.into()).await.is_ok());
 
         Ok(())
     }

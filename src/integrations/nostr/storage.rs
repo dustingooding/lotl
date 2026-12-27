@@ -13,7 +13,9 @@ use std::time::Duration;
 /// How long processed event IDs are remembered
 ///
 /// Must exceed the time that relays keep redelivering events, which is at least
-/// [`NOSTR_TIMESTAMP_JITTER`](super::NOSTR_TIMESTAMP_JITTER).
+/// [`NOSTR_TIMESTAMP_JITTER`](super::NOSTR_TIMESTAMP_JITTER). Must also exceed the lifetime of a
+/// signed prekey (about 14 days). Until that key is deleted, a message that opened a since-deleted
+/// session would decrypt again.
 #[cfg(feature = "nostr")]
 const PROCESSED_EVENT_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
