@@ -57,8 +57,8 @@ use crate::storage_trait::{
 use crate::types::{ContactInfo, LotlConfig, MaintenanceResult};
 use libsignal_protocol::{
     kem, DeviceId, GenericSignedPreKey, IdentityKeyStore, KyberPreKeyId, KyberPreKeyRecord,
-    KyberPreKeyStore, PreKeyBundle, PreKeyId, PreKeyStore, ProtocolAddress, SignedPreKeyId,
-    SignedPreKeyStore,
+    KyberPreKeyStore, PreKeyBundle, PreKeyId, PreKeyStore, ProtocolAddress, PublicKey,
+    SignedPreKeyId, SignedPreKeyStore,
 };
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,9 @@ pub struct Lotl {
 }
 
 /// Serializable prekey bundle format
+///
+/// An empty `pre_key_public` means that the bundle has no one-time prekey. An `Option` would
+/// change the encoding, and bundles from lotl 0.3.0 would no longer parse.
 #[derive(Serialize, Deserialize)]
 struct SerializableBundle {
     version: String,
@@ -106,6 +109,18 @@ struct SerializableBundle {
     kyber_pre_key_id: u32,
     kyber_pre_key_public: Vec<u8>,
     kyber_pre_key_signature: Vec<u8>,
+}
+
+impl SerializableBundle {
+    fn one_time_pre_key(&self) -> Result<Option<(PreKeyId, PublicKey)>> {
+        if self.pre_key_public.is_empty() {
+            return Ok(None);
+        }
+        let public_key = PublicKey::deserialize(&self.pre_key_public).map_err(|e| {
+            LotlError::Crypto(format!("Failed to deserialize pre-key public: {}", e))
+        })?;
+        Ok(Some((PreKeyId::from(self.pre_key_id), public_key)))
+    }
 }
 
 impl Lotl {
@@ -263,10 +278,15 @@ impl Lotl {
         ))
     }
 
-    /// Generates a serialized prekey bundle for distribution
+    /// Generates a serialized prekey bundle for one peer
     ///
-    /// The bundle contains all necessary public keys for peers to establish
+    /// The bundle contains all necessary public keys for a peer to establish
     /// a session with this instance. The bundle is serialized using bincode.
+    ///
+    /// It includes a one-time prekey, which is deleted when the first session opens. Anyone else
+    /// who uses the same bundle sends messages that cannot be decrypted. Bundles generated before
+    /// that session opens hold the same one-time prekey. To publish a bundle for several peers,
+    /// use [`generate_shared_prekey_bundle`](Self::generate_shared_prekey_bundle).
     ///
     /// # Returns
     ///
@@ -283,9 +303,6 @@ impl Lotl {
             .as_mut()
             .ok_or_else(|| LotlError::Storage("Storage not initialized".to_string()))?;
 
-        let identity_key_pair = storage.identity_store().get_identity_key_pair().await?;
-        let registration_id = storage.identity_store().get_local_registration_id().await?;
-
         let pre_key_id = storage
             .pre_key_store()
             .get_max_pre_key_id()
@@ -294,6 +311,49 @@ impl Lotl {
             .ok_or_else(|| LotlError::KeyNotFound("No pre-keys available".to_string()))?;
         let pre_key_record =
             storage.pre_key_store().get_pre_key(PreKeyId::from(pre_key_id)).await?;
+
+        let bundle = SerializableBundle {
+            pre_key_id,
+            pre_key_public: pre_key_record.public_key()?.serialize().to_vec(),
+            ..self.reusable_bundle().await?
+        };
+        Ok(bincode::serialize(&bundle)?)
+    }
+
+    /// Generates a serialized prekey bundle that any number of peers can use
+    ///
+    /// The bundle has no one-time prekey, because the first peer would use it up. Instead, every
+    /// session relies on the signed prekey and the Kyber prekey. Until those are deleted, someone
+    /// who steals them together with the identity key can read recorded messages that peers sent
+    /// before receiving a first reply.
+    ///
+    /// [`perform_key_maintenance`](Self::perform_key_maintenance) limits that time, so call it
+    /// regularly. Publish a new bundle whenever it reports a rotated key. The old keys are kept for
+    /// 7 more days. After that, messages from sessions that peers opened with them fail to decrypt
+    /// unless a message from that session arrived earlier.
+    ///
+    /// # Returns
+    /// A tuple of (bundle_bytes, signed_pre_key_id, kyber_pre_key_id)
+    ///
+    /// # Errors
+    /// Returns an error if key retrieval or serialization fails
+    pub async fn generate_shared_prekey_bundle(&mut self) -> Result<(Vec<u8>, u32, u32)> {
+        let bundle = self.reusable_bundle().await?;
+        let bytes = bincode::serialize(&bundle)?;
+        Ok((bytes, bundle.signed_pre_key_id, bundle.kyber_pre_key_id))
+    }
+
+    /// Assembles a bundle from the keys that several sessions can share
+    async fn reusable_bundle(&mut self) -> Result<SerializableBundle> {
+        self.ensure_storage_initialized().await?;
+
+        let storage = self
+            .storage
+            .as_mut()
+            .ok_or_else(|| LotlError::Storage("Storage not initialized".to_string()))?;
+
+        let identity_key_pair = storage.identity_store().get_identity_key_pair().await?;
+        let registration_id = storage.identity_store().get_local_registration_id().await?;
 
         let signed_pre_key_id = storage
             .signed_pre_key_store()
@@ -317,12 +377,12 @@ impl Lotl {
             .get_kyber_pre_key(KyberPreKeyId::from(kyber_pre_key_id))
             .await?;
 
-        let bundle = SerializableBundle {
+        Ok(SerializableBundle {
             version: env!("CARGO_PKG_VERSION").to_string(),
             registration_id,
             device_id: 1,
-            pre_key_id,
-            pre_key_public: pre_key_record.public_key()?.serialize().to_vec(),
+            pre_key_id: 0,
+            pre_key_public: Vec::new(),
             signed_pre_key_id,
             signed_pre_key_public: signed_pre_key_record.public_key()?.serialize().to_vec(),
             signed_pre_key_signature: signed_pre_key_record.signature()?.to_vec(),
@@ -330,9 +390,7 @@ impl Lotl {
             kyber_pre_key_id,
             kyber_pre_key_public: kyber_pre_key_record.public_key()?.serialize().to_vec(),
             kyber_pre_key_signature: kyber_pre_key_record.signature()?.to_vec(),
-        };
-
-        Ok(bincode::serialize(&bundle)?)
+        })
     }
 
     /// Processes a peer's prekey bundle to establish a session
@@ -364,15 +422,11 @@ impl Lotl {
 
         let identity_key =
             libsignal_protocol::IdentityKey::decode(&serialized_bundle.identity_key)?;
-        let pre_key_public = libsignal_protocol::PublicKey::deserialize(
-            &serialized_bundle.pre_key_public,
-        )
-        .map_err(|e| LotlError::Crypto(format!("Failed to deserialize pre-key public: {}", e)))?;
+        let one_time_pre_key = serialized_bundle.one_time_pre_key()?;
         let signed_pre_key_public =
-            libsignal_protocol::PublicKey::deserialize(&serialized_bundle.signed_pre_key_public)
-                .map_err(|e| {
-                    LotlError::Crypto(format!("Failed to deserialize signed pre-key public: {}", e))
-                })?;
+            PublicKey::deserialize(&serialized_bundle.signed_pre_key_public).map_err(|e| {
+                LotlError::Crypto(format!("Failed to deserialize signed pre-key public: {}", e))
+            })?;
         let kyber_pre_key_public = libsignal_protocol::kem::PublicKey::deserialize(
             &serialized_bundle.kyber_pre_key_public,
         )
@@ -384,7 +438,7 @@ impl Lotl {
             serialized_bundle.registration_id,
             DeviceId::new(serialized_bundle.device_id)
                 .map_err(|e| LotlError::Storage(format!("Invalid device ID: {}", e)))?,
-            Some((PreKeyId::from(serialized_bundle.pre_key_id), pre_key_public)),
+            one_time_pre_key,
             SignedPreKeyId::from(serialized_bundle.signed_pre_key_id),
             signed_pre_key_public,
             serialized_bundle.signed_pre_key_signature.clone(),
@@ -557,7 +611,9 @@ impl Lotl {
     /// - Rotates signed pre-key if needed (every 7 days)
     /// - Rotates kyber pre-key if needed (every 7 days)
     /// - Replenishes one-time pre-keys if below threshold
-    /// - Cleans up expired keys
+    /// - Deletes signed and kyber pre-keys that were replaced more than 7 days ago
+    ///
+    /// Publish a new bundle when a signed or kyber pre-key was rotated.
     ///
     /// # Returns
     ///
@@ -687,76 +743,6 @@ impl Lotl {
         &self.config
     }
 
-    /// Generates a serialized prekey bundle with key ID metadata
-    ///
-    /// Returns the bundle bytes alongside the individual key IDs,
-    /// useful for tracking which keys were published.
-    ///
-    /// # Returns
-    /// A tuple of (bundle_bytes, pre_key_id, signed_pre_key_id, kyber_pre_key_id)
-    pub async fn generate_prekey_bundle_with_metadata(
-        &mut self,
-    ) -> Result<(Vec<u8>, u32, u32, u32)> {
-        self.ensure_storage_initialized().await?;
-
-        let storage = self
-            .storage
-            .as_mut()
-            .ok_or_else(|| LotlError::Storage("Storage not initialized".to_string()))?;
-
-        let identity_key_pair = storage.identity_store().get_identity_key_pair().await?;
-        let registration_id = storage.identity_store().get_local_registration_id().await?;
-
-        let pre_key_id = storage
-            .pre_key_store()
-            .get_max_pre_key_id()
-            .await
-            .map_err(|e| LotlError::Storage(e.to_string()))?
-            .ok_or_else(|| LotlError::KeyNotFound("No pre-keys available".to_string()))?;
-        let pre_key_record =
-            storage.pre_key_store().get_pre_key(PreKeyId::from(pre_key_id)).await?;
-
-        let signed_pre_key_id = storage
-            .signed_pre_key_store()
-            .get_max_signed_pre_key_id()
-            .await
-            .map_err(|e| LotlError::Storage(e.to_string()))?
-            .ok_or_else(|| LotlError::KeyNotFound("No signed pre-key available".to_string()))?;
-        let signed_pre_key_record = storage
-            .signed_pre_key_store()
-            .get_signed_pre_key(SignedPreKeyId::from(signed_pre_key_id))
-            .await?;
-
-        let kyber_pre_key_id = storage
-            .kyber_pre_key_store()
-            .get_max_kyber_pre_key_id()
-            .await
-            .map_err(|e| LotlError::Storage(e.to_string()))?
-            .ok_or_else(|| LotlError::KeyNotFound("No kyber pre-key available".to_string()))?;
-        let kyber_pre_key_record = storage
-            .kyber_pre_key_store()
-            .get_kyber_pre_key(KyberPreKeyId::from(kyber_pre_key_id))
-            .await?;
-
-        let bundle = SerializableBundle {
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            registration_id,
-            device_id: 1,
-            pre_key_id,
-            pre_key_public: pre_key_record.public_key()?.serialize().to_vec(),
-            signed_pre_key_id,
-            signed_pre_key_public: signed_pre_key_record.public_key()?.serialize().to_vec(),
-            signed_pre_key_signature: signed_pre_key_record.signature()?.to_vec(),
-            identity_key: identity_key_pair.identity_key().serialize().to_vec(),
-            kyber_pre_key_id,
-            kyber_pre_key_public: kyber_pre_key_record.public_key()?.serialize().to_vec(),
-            kyber_pre_key_signature: kyber_pre_key_record.signature()?.to_vec(),
-        };
-
-        let bytes = bincode::serialize(&bundle)?;
-        Ok((bytes, pre_key_id, signed_pre_key_id, kyber_pre_key_id))
-    }
-
     /// Returns the identity key bytes from a serialized bundle
     pub fn identity_key_from_bundle(bundle_bytes: &[u8]) -> Result<Vec<u8>> {
         let bundle: SerializableBundle = bincode::deserialize(bundle_bytes)?;
@@ -778,7 +764,7 @@ impl Lotl {
     ///
     /// # Returns
     ///
-    /// The lotl version string embedded in the bundle (e.g., "0.3.0")
+    /// The lotl version string embedded in the bundle (e.g., "0.4.0")
     ///
     /// # Errors
     ///
@@ -791,7 +777,7 @@ impl Lotl {
     /// # fn example(bundle: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     /// let version = Lotl::bundle_version(bundle)?;
     /// // Check if major version matches (semver compatibility)
-    /// if !version.starts_with("0.3.") {
+    /// if !version.starts_with("0.4.") {
     ///     return Err("Incompatible bundle version".into());
     /// }
     /// # Ok(())
@@ -824,7 +810,7 @@ mod tests {
 
     #[test]
     fn test_version() {
-        assert_eq!(version(), "0.3.0");
+        assert_eq!(version(), "0.4.0");
     }
 
     #[tokio::test]

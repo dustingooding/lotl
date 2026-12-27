@@ -28,13 +28,17 @@ impl Lotl {
     }
 
     /// Generates a prekey bundle that also proves ownership of the local Nostr key
+    ///
+    /// Any number of people can open a session from it. See
+    /// [`generate_shared_prekey_bundle`](Self::generate_shared_prekey_bundle) for the security
+    /// trade-off and for when to publish a new one.
     pub async fn generate_nostr_bundle(&mut self, config: &NostrConfig) -> Result<NostrBundleInfo> {
         let binding = NostrIdentityBinding::create(&self.local_identity()?, config)?;
-        let (prekey_bundle, pre_key_id, signed_pre_key_id, kyber_pre_key_id) =
-            self.generate_prekey_bundle_with_metadata().await?;
+        let (prekey_bundle, signed_pre_key_id, kyber_pre_key_id) =
+            self.generate_shared_prekey_bundle().await?;
         let bytes = wire::encode(&NostrBundle { binding, prekey_bundle })?;
 
-        Ok(NostrBundleInfo { bytes, pre_key_id, signed_pre_key_id, kyber_pre_key_id })
+        Ok(NostrBundleInfo { bytes, signed_pre_key_id, kyber_pre_key_id })
     }
 
     /// Verifies a bundle and returns the fingerprint of the identity that published it
@@ -350,5 +354,27 @@ mod tests {
 
         let error = bob.decrypt_from_nostr(&forged, &config).await.err().unwrap();
         assert!(error.to_string().contains("missing its Nostr identity binding"));
+    }
+
+    #[tokio::test]
+    async fn bundle_with_a_one_time_prekey_still_works_and_is_reported_as_stale() {
+        let config = NostrConfig::default();
+        let in_memory = || Config { db_path: ":memory:".to_string(), ..Default::default() };
+        let mut alice = Lotl::new(in_memory()).await.unwrap();
+        let mut bob = Lotl::new(in_memory()).await.unwrap();
+        let bundle_from_0_3_0 = wire::encode(&NostrBundle {
+            binding: NostrIdentityBinding::create(&bob.local_identity().unwrap(), &config).unwrap(),
+            prekey_bundle: bob.generate_prekey_bundle().await.unwrap(),
+        })
+        .unwrap();
+
+        let bob_fingerprint =
+            alice.process_nostr_bundle(&bundle_from_0_3_0, None, &config).await.unwrap();
+        let event = alice.wrap_for_nostr(&bob_fingerprint, b"hello", &config).await.unwrap();
+
+        match bob.unwrap_from_nostr(&event, &config).await.unwrap() {
+            NostrUnwrapResult::Message(message) => assert!(message.pre_key_consumed),
+            _ => panic!("expected a message"),
+        }
     }
 }

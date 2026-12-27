@@ -6,6 +6,11 @@ use hkdf::{
     hmac::{Hmac, Mac},
     Hkdf,
 };
+use libsignal_protocol::{
+    GenericSignedPreKey, KyberPreKeyRecord, KyberPreKeyStore, SignedPreKeyRecord,
+    SignedPreKeyStore, Timestamp as KeyTimestamp,
+};
+use lotl::storage_trait::SignalStorageContainer;
 use lotl::{Config, Lotl, NostrConfig, NostrDecryptResult, NostrUnwrapResult};
 use nostr::{nips::nip44, Event, EventBuilder, JsonUtil, Keys, Kind, PublicKey, Tag, Timestamp};
 use sha2::Sha256;
@@ -97,6 +102,22 @@ fn authenticated_empty_nip44(keys: &Keys, recipient: &PublicKey) -> String {
     STANDARD.encode([&[2u8][..], &nonce, &mac.finalize().into_bytes()].concat())
 }
 
+/// Backdates the prekeys that a new `peer` starts with
+async fn age_first_prekeys(peer: &mut Peer, days: u64) -> TestResult {
+    let created = KeyTimestamp::from_epoch_millis(now_ms() - days * 24 * 60 * 60 * 1000);
+    let storage = peer.lotl.storage_mut().unwrap();
+
+    let signed = storage.signed_pre_key_store().get_signed_pre_key(1.into()).await?;
+    let aged =
+        SignedPreKeyRecord::new(1.into(), created, &signed.key_pair()?, &signed.signature()?);
+    storage.signed_pre_key_store().save_signed_pre_key(1.into(), &aged).await?;
+
+    let kyber = storage.kyber_pre_key_store().get_kyber_pre_key(1.into()).await?;
+    let aged = KyberPreKeyRecord::new(1.into(), created, &kyber.key_pair()?, &kyber.signature()?);
+    storage.kyber_pre_key_store().save_kyber_pre_key(1.into(), &aged).await?;
+    Ok(())
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
 }
@@ -121,7 +142,7 @@ async fn strangers_can_hold_a_conversation() -> TestResult {
     let received = bob.receive(&opening).await;
     assert_eq!(received.plaintext, b"hello");
     assert!(received.is_new_contact);
-    assert!(received.pre_key_consumed);
+    assert!(!received.pre_key_consumed);
     assert_eq!(received.fingerprint, alice.lotl.get_fingerprint()?);
     assert_eq!(bob.lotl.get_peer_nostr_pubkey(&received.fingerprint)?, Some(alice.pubkey.clone()));
 
@@ -135,6 +156,65 @@ async fn strangers_can_hold_a_conversation() -> TestResult {
     let received = bob.receive(&followup).await;
     assert_eq!(received.plaintext, b"how are you?");
     assert!(!received.pre_key_consumed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn several_people_can_open_sessions_from_one_bundle() -> TestResult {
+    for alice_arrives_first in [true, false] {
+        let (mut alice, mut bob, mut carol) =
+            (Peer::new().await, Peer::new().await, Peer::new().await);
+        let bundle = bob.bundle().await;
+
+        let mut inbox = Vec::new();
+        for sender in [&mut alice, &mut carol] {
+            let bob_fingerprint =
+                sender.lotl.process_nostr_bundle(&bundle, None, &sender.nostr).await?;
+            let first = sender.wrap(&bob_fingerprint, b"first").await;
+            let second = sender.wrap(&bob_fingerprint, b"second").await;
+            inbox.push([first, second]);
+        }
+        if !alice_arrives_first {
+            inbox.reverse();
+        }
+
+        for [first, second] in &inbox {
+            assert_eq!(bob.receive(first).await.plaintext, b"first");
+            assert_eq!(bob.receive(second).await.plaintext, b"second");
+        }
+
+        for sender in [&mut alice, &mut carol] {
+            let reply = bob.wrap(&sender.lotl.get_fingerprint()?, b"reply").await;
+            assert_eq!(sender.receive(&reply).await.plaintext, b"reply");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn messages_waiting_during_a_long_absence_survive_key_rotation() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
+    age_first_prekeys(&mut bob, 20).await?;
+    let bob_fingerprint = alice.connect_to(&mut bob).await;
+    let event = alice.wrap(&bob_fingerprint, b"hello").await;
+
+    let maintenance = bob.lotl.perform_key_maintenance().await?;
+
+    assert!(maintenance.signed_pre_key_rotated && maintenance.kyber_pre_key_rotated);
+    assert_eq!(bob.receive(&event).await.plaintext, b"hello");
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_a_session_does_not_let_its_opening_message_replay() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
+    let bob_fingerprint = alice.connect_to(&mut bob).await;
+    let event = alice.wrap(&bob_fingerprint, b"hello").await;
+    let alice_fingerprint = bob.receive(&event).await.fingerprint;
+
+    bob.lotl.delete_session(alice_fingerprint).await?;
+
+    assert!(matches!(bob.unwrap(&event).await?, NostrUnwrapResult::AlreadyProcessed));
     Ok(())
 }
 
