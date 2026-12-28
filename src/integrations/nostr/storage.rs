@@ -6,7 +6,7 @@
 #[cfg(feature = "nostr")]
 use crate::error::Result;
 #[cfg(feature = "nostr")]
-use crate::integrations::nostr::types::NostrBundleInfo;
+use crate::integrations::nostr::{queue_storage, types::NostrBundleInfo};
 #[cfg(feature = "nostr")]
 use rusqlite::{Connection, OptionalExtension};
 #[cfg(feature = "nostr")]
@@ -44,6 +44,7 @@ pub(crate) struct AnnouncementRecord {
 /// - nostr_processed_events detects redelivered events
 /// - nostr_bundle_announcements holds the latest announcement from each author
 /// - nostr_own_bundles holds which of our keys were announced last
+/// - nostr_accepted_announcements holds the date of our last announcement that a relay accepted
 /// - nostr_message_sync holds the time of the last sync
 ///
 /// # Arguments
@@ -108,6 +109,16 @@ pub fn init_nostr_tables(conn: &Connection) -> Result<()> {
     )?;
 
     conn.execute(
+        "CREATE TABLE IF NOT EXISTS nostr_accepted_announcements (
+            bundle_tag TEXT NOT NULL,
+            author TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (bundle_tag, author)
+        )",
+        [],
+    )?;
+
+    conn.execute(
         "CREATE TABLE IF NOT EXISTS nostr_message_sync (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             synced_at INTEGER NOT NULL
@@ -115,7 +126,7 @@ pub fn init_nostr_tables(conn: &Connection) -> Result<()> {
         [],
     )?;
 
-    Ok(())
+    queue_storage::init_queue_table(conn)
 }
 
 /// Stores a Nostr identity mapping
@@ -206,18 +217,18 @@ pub fn get_fingerprint_by_nostr_pubkey(
     }
 }
 
-/// Checks whether an event was recorded by [`record_processed_event`]
+/// Checks whether an event or payload was recorded by [`record_processed_event`]
 #[cfg(feature = "nostr")]
 pub(crate) fn is_event_processed(conn: &Connection, event_id: &str) -> Result<bool> {
     let mut stmt = conn.prepare("SELECT 1 FROM nostr_processed_events WHERE event_id = ?1")?;
     Ok(stmt.exists([event_id])?)
 }
 
-/// Remembers a processed event, and forgets those older than the retention period
+/// Remembers a processed event or payload, and forgets those older than the retention period
 ///
 /// # Arguments
 /// * `conn` - SQLite database connection
-/// * `event_id` - Nostr event ID (hex encoded)
+/// * `event_id` - Nostr event ID, or SHA-256 hash of a payload (hex encoded)
 /// * `now` - Current Unix time in seconds
 #[cfg(feature = "nostr")]
 pub(crate) fn record_processed_event(conn: &Connection, event_id: &str, now: u64) -> Result<()> {
@@ -313,9 +324,33 @@ pub(crate) fn delete_own_bundle(conn: &Connection, bundle_tag: &str) -> Result<(
 
 /// Records that a relay holds an announcement. Does nothing if it is not our latest one.
 #[cfg(feature = "nostr")]
-pub(crate) fn mark_own_bundle_accepted(conn: &Connection, event_id: &str) -> Result<()> {
+pub(crate) fn record_announcement_accepted(conn: &Connection, event_id: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO nostr_accepted_announcements (bundle_tag, author, created_at)
+         SELECT bundle_tag, author, created_at FROM nostr_bundle_announcements
+         WHERE event_id = ?1",
+        [event_id],
+    )?;
     conn.execute("UPDATE nostr_own_bundles SET is_accepted = 1 WHERE event_id = ?1", [event_id])?;
     Ok(())
+}
+
+/// Retrieves the date of the last announcement passed to [`record_announcement_accepted`]
+#[cfg(feature = "nostr")]
+pub(crate) fn get_accepted_announcement_time(
+    conn: &Connection,
+    bundle_tag: &str,
+    author: &str,
+) -> Result<Option<u64>> {
+    let created_at = conn
+        .query_row(
+            "SELECT created_at FROM nostr_accepted_announcements
+             WHERE bundle_tag = ?1 AND author = ?2",
+            [bundle_tag, author],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(created_at)
 }
 
 /// Checks whether a relay accepted a bundle that holds our newest keys

@@ -4,7 +4,7 @@
 mod common;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use common::{age_first_prekeys, Peer, TestResult};
+use common::{age_first_prekeys, now_ms, Peer, TestResult};
 use lotl::{NostrAnnouncement, NostrPublishedBundle, NostrVersionRequirement};
 use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
 
@@ -325,5 +325,39 @@ async fn bundle_stays_stale_after_rotation_until_a_relay_accepts_a_new_one() -> 
     assert!(!alice.lotl.is_nostr_bundle_current(&alice.nostr)?);
     alice.lotl.record_nostr_announcement_accepted(&new)?;
     assert!(alice.lotl.is_nostr_bundle_current(&alice.nostr)?);
+    Ok(())
+}
+
+/// Makes the last announcement look as if the clock had been a year ahead
+fn date_last_announcement_a_year_ahead(peer: &Peer) -> u64 {
+    let date = now_ms() / 1000 + 365 * 24 * 60 * 60;
+    peer.execute(&format!("UPDATE nostr_bundle_announcements SET created_at = {date}"));
+    date
+}
+
+#[tokio::test]
+async fn unaccepted_announcement_from_a_wrong_clock_is_ignored() {
+    let mut alice = Peer::new().await;
+    announce(&mut alice).await;
+    date_last_announcement_a_year_ahead(&alice);
+
+    for event in [announce(&mut alice).await, withdraw(&alice)] {
+        assert!(created_at(&event) <= now_ms() / 1000 + 5);
+    }
+}
+
+#[tokio::test]
+async fn accepted_announcement_from_a_wrong_clock_is_still_replaced() -> TestResult {
+    let mut alice = Peer::new().await;
+
+    for is_withdrawal in [false, true] {
+        let event = if is_withdrawal { withdraw(&alice) } else { announce(&mut alice).await };
+        let date = date_last_announcement_a_year_ahead(&alice);
+        alice.lotl.record_nostr_announcement_accepted(&event_id(&event))?;
+
+        assert_eq!(created_at(&announce(&mut alice).await), date + 1);
+        assert_eq!(created_at(&announce(&mut alice).await), date + 2);
+        alice.execute("DELETE FROM nostr_accepted_announcements");
+    }
     Ok(())
 }

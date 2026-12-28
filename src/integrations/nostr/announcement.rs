@@ -16,9 +16,12 @@ use crate::Lotl;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
 use semver::Version;
-use std::{cmp::Ordering, fmt::Display};
+use std::{cmp::Ordering, fmt::Display, time::Duration};
 
 const BUNDLE_TAG_NAME: &str = "d";
+
+/// How far ahead of the clock an announcement may be dated before relays are likely to refuse it
+const MAX_FUTURE: Duration = Duration::from_secs(10 * 60);
 
 impl Lotl {
     /// Generates a prekey bundle and the event that publishes it
@@ -44,11 +47,12 @@ impl Lotl {
     }
 
     /// Records that a relay has accepted an event from
-    /// [`announce_nostr_bundle`](Self::announce_nostr_bundle)
+    /// [`announce_nostr_bundle`](Self::announce_nostr_bundle) or
+    /// [`withdraw_nostr_bundle`](Self::withdraw_nostr_bundle)
     pub fn record_nostr_announcement_accepted(&self, event_id: &str) -> Result<()> {
         let conn = self.connection();
         let conn = conn.lock().unwrap();
-        storage::mark_own_bundle_accepted(&conn, event_id)
+        storage::record_announcement_accepted(&conn, event_id)
     }
 
     /// Checks whether a relay has accepted a bundle that holds our newest keys
@@ -164,11 +168,24 @@ impl Lotl {
     }
 
     /// Relays drop an announcement that is not newer than the last, for example one that was
-    /// created in the same second
+    /// created in the same second.
+    ///
+    /// If the clock once ran far ahead, relays probably refused what was created then. Dating
+    /// later announcements after it would make relays refuse them too, so it counts only if a
+    /// relay is known to accept such dates.
     fn next_announcement_time(&self, keys: &Keys, config: &NostrConfig) -> Result<Timestamp> {
+        let author = keys.public_key().to_hex();
+        let last = self.latest_announcement(&author, config)?.map(|last| last.created_at);
+        let accepted = {
+            let conn = self.connection();
+            let conn = conn.lock().unwrap();
+            storage::get_accepted_announcement_time(&conn, &config.bundle_tag, &author)?
+        };
+
         let now = unix_time()?.as_secs();
-        let last = self.latest_announcement(&keys.public_key().to_hex(), config)?;
-        Ok(last.map_or(now, |last| now.max(last.created_at + 1)).into())
+        let is_far_ahead = |time: Option<u64>| time.is_some_and(|t| t > now + MAX_FUTURE.as_secs());
+        let previous = if is_far_ahead(last) && !is_far_ahead(accepted) { accepted } else { last };
+        Ok(previous.map_or(now, |previous| now.max(previous + 1)).into())
     }
 
     fn is_announcement_outdated(

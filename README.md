@@ -59,9 +59,25 @@ reads one received from a relay. Connecting to relays is up to the app.
 - **Contents** are protected by the Signal session, which is forward secret once the recipient has
   replied (see [Prekey bundles](#prekey-bundles)).
 - **The sender** is hidden by an envelope: a kind 1059 gift wrap signed by a throwaway key. Relays
-  see the recipient, the approximate size, and a timestamp moved up to 2 days into the past.
+  see the recipient, the approximate size, and a timestamp moved up to 46 hours into the past.
 - **Limit:** the envelope is not forward secret. If a recipient's Nostr key leaks, recorded events
   reveal who sent them, but not what they say.
+
+### Sending messages
+
+`wrap_for_nostr` needs a session, and its event is lost if no relay accepts it. The queue keeps
+messages until then, also after a restart:
+
+1. `queue_nostr_message` stores a message, with or without a connection or a session.
+2. `prepare_queued_nostr_messages` encrypts what it can and returns every event to publish. Call it
+   when a relay is connected and again before each attempt to resend.
+3. `record_nostr_message_accepted` removes the message once a relay has accepted its event.
+
+- **New events:** if no relay accepts an event for an hour, the message moves to a new event, because
+  recipients may no longer find the old one. `replaces_event_id` names the event that the app should
+  stop publishing. Recipients that get both see the message once.
+- **Failures:** messages that can never be encrypted are removed and returned in `failed`. After a
+  database error, a message stays queued.
 
 ### Receiving messages
 
