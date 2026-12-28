@@ -71,8 +71,9 @@ pub use crate::types::{
 #[cfg(feature = "nostr")]
 pub use crate::integrations::nostr::{
     NostrAnnouncement, NostrBundleAnnouncement, NostrBundleInfo, NostrConfig, NostrDecryptResult,
-    NostrKeys, NostrPublishedBundle, NostrReceiveResult, NostrUnwrapResult,
-    NostrVersionRequirement, NOSTR_TIMESTAMP_JITTER,
+    NostrFailedMessage, NostrKeys, NostrOutgoingEvent, NostrPublishedBundle, NostrQueueUpdate,
+    NostrQueuedMessage, NostrReceiveResult, NostrUnwrapResult, NostrVersionRequirement,
+    NOSTR_MAX_QUEUED_LENGTH, NOSTR_TIMESTAMP_JITTER,
 };
 
 /// Main API entry point for lotl
@@ -765,7 +766,7 @@ impl Lotl {
     ///
     /// # Returns
     ///
-    /// The lotl version string embedded in the bundle (e.g., "0.5.0")
+    /// The lotl version string embedded in the bundle (e.g., "0.5.1")
     ///
     /// # Errors
     ///
@@ -811,7 +812,7 @@ mod tests {
 
     #[test]
     fn test_version() {
-        assert_eq!(version(), "0.5.0");
+        assert_eq!(version(), "0.5.1");
     }
 
     #[tokio::test]

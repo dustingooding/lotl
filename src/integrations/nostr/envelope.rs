@@ -13,11 +13,17 @@ use nostr::{
 };
 use std::{fmt::Display, time::Duration};
 
+/// How far subscriptions must reach back before the last time the app was connected
+///
+/// Relays filter on the public timestamp of an envelope, which its sender moves into the past.
+pub const NOSTR_TIMESTAMP_JITTER: Duration = Duration::from_secs(2 * 24 * 60 * 60);
+
 /// How far into the past an envelope's public timestamp may be moved
 ///
-/// Relays filter on the public timestamp, so subscriptions must reach back at least this far
-/// before the last time the app was connected.
-pub const NOSTR_TIMESTAMP_JITTER: Duration = Duration::from_secs(2 * 24 * 60 * 60);
+/// The remaining 2 hours of [`NOSTR_TIMESTAMP_JITTER`] cover a relay that accepts the envelope up
+/// to 1 hour late, and peers whose clocks differ by up to 1 hour.
+pub(crate) const MAX_BACKDATING: Duration =
+    NOSTR_TIMESTAMP_JITTER.saturating_sub(Duration::from_secs(2 * 60 * 60));
 
 /// Distinguishes our payloads from other protocols that use gift wraps, such as NIP-17
 const MAGIC: &[u8] = b"lotl";
@@ -39,7 +45,7 @@ pub(crate) fn seal(payload: &[u8], recipient: PublicKey) -> Result<Event> {
     .map_err(|e| LotlError::Crypto(format!("Failed to encrypt Nostr envelope: {}", e)))?;
 
     EventBuilder::new(Kind::GiftWrap, content, [Tag::public_key(recipient)])
-        .custom_created_at(Timestamp::tweaked(0..NOSTR_TIMESTAMP_JITTER.as_secs()))
+        .custom_created_at(Timestamp::tweaked(0..MAX_BACKDATING.as_secs()))
         .to_event(&throwaway_keys)
         .map_err(|e| LotlError::Crypto(format!("Failed to sign Nostr envelope: {}", e)))
 }
@@ -65,4 +71,25 @@ pub(crate) fn open(envelope: &Event, recipient: &SecretKey) -> Option<Vec<u8>> {
 
 fn invalid_event(reason: impl Display) -> LotlError {
     LotlError::Crypto(format!("Invalid Nostr event: {}", reason))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recipients_find_an_envelope_that_was_accepted_late() {
+        let late = 60 * 60;
+        let clock_difference = 60 * 60;
+        let recipient = Keys::generate().public_key();
+
+        for _ in 0..300 {
+            let now = Timestamp::now().as_u64();
+            let public_time = seal(b"payload", recipient).unwrap().created_at.as_u64();
+
+            let subscription_start =
+                now + late + clock_difference - NOSTR_TIMESTAMP_JITTER.as_secs();
+            assert!(public_time >= subscription_start);
+        }
+    }
 }

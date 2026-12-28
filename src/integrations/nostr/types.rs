@@ -121,7 +121,7 @@ pub struct NostrDecryptResult {
 #[cfg(feature = "nostr")]
 pub enum NostrUnwrapResult {
     Message(NostrDecryptResult),
-    /// Relay delivered an event again whose message was already returned
+    /// The message was already returned, from this event or from another one that carries it
     AlreadyProcessed,
     /// Gift wrap that belongs to another protocol or recipient
     NotLotl,
@@ -135,10 +135,61 @@ pub enum NostrReceiveResult {
         history_id: i64,
         message: NostrDecryptResult,
     },
-    /// Relay delivered an event again whose message was already returned
+    /// The message was already returned, from this event or from another one that carries it
     AlreadyProcessed,
     /// Gift wrap that belongs to another protocol or recipient
     NotLotl,
+}
+
+/// Message that waits until a relay accepts it
+#[cfg(feature = "nostr")]
+#[derive(Debug, Clone)]
+pub struct NostrQueuedMessage {
+    pub queue_id: i64,
+    /// Recipient's Nostr public key (hex)
+    pub recipient: String,
+    /// ID that the app gave to the message
+    pub reference: Option<String>,
+    /// When the message was queued, in milliseconds since the Unix epoch
+    pub queued_at_ms: u64,
+    /// Deleted once the message is encrypted
+    pub plaintext: Option<Vec<u8>>,
+    /// Event that carries the message (hex), once it is encrypted
+    pub event_id: Option<String>,
+}
+
+/// What to do after preparing the queue
+#[cfg(feature = "nostr")]
+#[derive(Debug, Clone, Default)]
+pub struct NostrQueueUpdate {
+    /// Events to publish, oldest message first, including those returned before
+    pub ready: Vec<NostrOutgoingEvent>,
+    /// Messages that can never be sent. They are no longer in the queue.
+    pub failed: Vec<NostrFailedMessage>,
+}
+
+/// Event that no relay has accepted yet
+#[cfg(feature = "nostr")]
+#[derive(Debug, Clone)]
+pub struct NostrOutgoingEvent {
+    pub queue_id: i64,
+    pub event_id: String,
+    /// Signed event, ready to publish
+    pub event_json: String,
+    /// Older event with the same message, which the app should stop publishing
+    ///
+    /// Set only when the event is returned for the first time.
+    pub replaces_event_id: Option<String>,
+}
+
+/// Message that was removed from the queue because it cannot be encrypted
+#[cfg(feature = "nostr")]
+#[derive(Debug, Clone)]
+pub struct NostrFailedMessage {
+    pub queue_id: i64,
+    /// ID that the app gave to the message
+    pub reference: Option<String>,
+    pub reason: String,
 }
 
 /// Nostr keypair derived from Signal Protocol identity

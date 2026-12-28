@@ -15,8 +15,9 @@ use crate::integrations::nostr::{
 };
 use crate::message_history;
 use crate::Lotl;
-use libsignal_protocol::{IdentityKey, IdentityKeyPair, PreKeySignalMessage};
-use nostr::{EventId, JsonUtil, PublicKey};
+use libsignal_protocol::{IdentityKey, IdentityKeyPair, PreKeySignalMessage, SignalProtocolError};
+use nostr::{JsonUtil, PublicKey};
+use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 impl Lotl {
@@ -93,7 +94,10 @@ impl Lotl {
     /// Encrypts a message and wraps it in an event that hides who sent it
     ///
     /// Relays see only the recipient, a throwaway author key, and a timestamp moved up to
-    /// [`NOSTR_TIMESTAMP_JITTER`](super::NOSTR_TIMESTAMP_JITTER) into the past.
+    /// 46 hours into the past.
+    ///
+    /// The event is lost if no relay accepts it. To keep the message until then, use
+    /// [`queue_nostr_message`](Self::queue_nostr_message).
     ///
     /// The envelope is not forward secret: a leaked recipient Nostr key reveals who sent past
     /// messages. It does not reveal their contents, which the Signal session protects.
@@ -166,7 +170,7 @@ impl Lotl {
         config: &NostrConfig,
     ) -> Result<NostrUnwrapResult> {
         let event = envelope::parse(event_json)?;
-        if self.is_event_processed(&event.id)? {
+        if self.is_processed(&event.id.to_hex())? {
             return Ok(NostrUnwrapResult::AlreadyProcessed);
         }
 
@@ -175,16 +179,29 @@ impl Lotl {
             return Ok(NostrUnwrapResult::NotLotl);
         };
 
+        // The sender may put the same message into a new event, which has another ID
+        let payload_hash = hex::encode(Sha256::digest(&payload));
+        if self.is_processed(&payload_hash)? {
+            return Ok(NostrUnwrapResult::AlreadyProcessed);
+        }
+
         let savepoint = Savepoint::begin(self.connection())?;
-        let message = self.decrypt_from_nostr(&payload, config).await?;
-        self.record_processed_event(&event.id)?;
+        let message = match self.decrypt_from_nostr(&payload, config).await {
+            // Releases before 0.5.1 did not record the hash
+            Err(LotlError::SignalProtocol(SignalProtocolError::DuplicatedMessage(..))) => {
+                return Ok(NostrUnwrapResult::AlreadyProcessed);
+            }
+            result => result?,
+        };
+        self.record_processed(&event.id.to_hex())?;
+        self.record_processed(&payload_hash)?;
         savepoint.commit()?;
         Ok(NostrUnwrapResult::Message(message))
     }
 
     /// Messages that open a session carry proof of the local Nostr key, because the recipient
     /// may never have seen our bundle.
-    async fn encrypt_for_nostr(
+    pub(super) async fn encrypt_for_nostr(
         &mut self,
         fingerprint: &str,
         plaintext: &[u8],
@@ -317,16 +334,16 @@ impl Lotl {
             .map_err(|e| LotlError::Crypto(format!("Invalid stored Nostr key: {}", e)))
     }
 
-    fn is_event_processed(&self, event_id: &EventId) -> Result<bool> {
+    fn is_processed(&self, id: &str) -> Result<bool> {
         let conn = self.connection();
         let conn = conn.lock().unwrap();
-        storage::is_event_processed(&conn, &event_id.to_hex())
+        storage::is_event_processed(&conn, id)
     }
 
-    fn record_processed_event(&self, event_id: &EventId) -> Result<()> {
+    fn record_processed(&self, id: &str) -> Result<()> {
         let conn = self.connection();
         let conn = conn.lock().unwrap();
-        storage::record_processed_event(&conn, &event_id.to_hex(), unix_time()?.as_secs())
+        storage::record_processed_event(&conn, id, unix_time()?.as_secs())
     }
 
     fn store_proven_contact(
