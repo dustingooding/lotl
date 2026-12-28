@@ -6,7 +6,7 @@
 
 use crate::error::{LotlError, Result};
 use crate::types::{ConversationRecord, MessageDirection};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, Row};
 
 /// Message type classification
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +68,7 @@ pub struct StoredMessage {
     pub fingerprint: String,
     /// Message direction
     pub direction: MessageDirection,
-    /// Timestamp in seconds since UNIX epoch
+    /// Timestamp in milliseconds since UNIX epoch
     pub timestamp: i64,
     /// Message type
     pub message_type: MessageType,
@@ -89,7 +89,7 @@ pub struct ExtendedConversationRecord {
     pub id: i64,
     /// Contact fingerprint
     pub fingerprint: String,
-    /// Timestamp of last message in seconds since UNIX epoch
+    /// Timestamp of last message in milliseconds since UNIX epoch
     pub last_message_timestamp: i64,
     /// Number of unread messages
     pub unread_count: u32,
@@ -192,6 +192,8 @@ fn get_or_create_conversation(conn: &Connection, fingerprint: &str) -> Result<i6
 
 /// Update conversation timestamp and optionally increment unread count
 ///
+/// Messages may arrive out of order, so an earlier timestamp than the current one is ignored.
+///
 /// # Arguments
 /// * `conn` - SQLite database connection
 /// * `conversation_id` - Conversation ID
@@ -206,14 +208,14 @@ fn update_conversation(
     if increment_unread {
         conn.execute(
             "UPDATE conversations
-             SET last_message_timestamp = ?1, unread_count = unread_count + 1
+             SET last_message_timestamp = MAX(last_message_timestamp, ?1), unread_count = unread_count + 1
              WHERE id = ?2",
             rusqlite::params![timestamp, conversation_id],
         )?;
     } else {
         conn.execute(
             "UPDATE conversations
-             SET last_message_timestamp = ?1
+             SET last_message_timestamp = MAX(last_message_timestamp, ?1)
              WHERE id = ?2",
             rusqlite::params![timestamp, conversation_id],
         )?;
@@ -227,7 +229,7 @@ fn update_conversation(
 /// # Arguments
 /// * `conn` - SQLite database connection
 /// * `fingerprint` - Contact fingerprint
-/// * `timestamp` - Message timestamp in seconds since UNIX epoch
+/// * `timestamp` - Message timestamp in milliseconds since UNIX epoch
 /// * `plaintext` - Decrypted message content
 /// * `was_prekey_message` - Whether this was a prekey message
 /// * `session_established` - Whether this message established a new session
@@ -272,7 +274,7 @@ pub fn store_incoming_message(
 /// # Arguments
 /// * `conn` - SQLite database connection
 /// * `fingerprint` - Contact fingerprint
-/// * `timestamp` - Message timestamp in seconds since UNIX epoch
+/// * `timestamp` - Message timestamp in milliseconds since UNIX epoch
 /// * `plaintext` - Message content before encryption
 ///
 /// # Returns
@@ -341,24 +343,7 @@ pub fn get_message(conn: &Connection, message_id: i64) -> Result<StoredMessage> 
          JOIN conversations c ON m.conversation_id = c.id
          WHERE m.id = ?1",
         [message_id],
-        |row| {
-            Ok(StoredMessage {
-                id: row.get(0)?,
-                conversation_id: row.get(1)?,
-                fingerprint: row.get(2)?,
-                direction: if row.get::<_, i64>(3)? == 0 {
-                    MessageDirection::Received
-                } else {
-                    MessageDirection::Sent
-                },
-                timestamp: row.get(4)?,
-                message_type: row.get::<_, i64>(5)?.into(),
-                plaintext: row.get(6)?,
-                delivery_status: row.get::<_, i64>(7)?.into(),
-                was_prekey_message: row.get(8)?,
-                session_established: row.get(9)?,
-            })
-        },
+        read_stored_message,
     );
 
     match result {
@@ -368,6 +353,46 @@ pub fn get_message(conn: &Connection, message_id: i64) -> Result<StoredMessage> 
         }
         Err(e) => Err(e.into()),
     }
+}
+
+fn read_stored_message(row: &Row) -> rusqlite::Result<StoredMessage> {
+    Ok(StoredMessage {
+        id: row.get(0)?,
+        conversation_id: row.get(1)?,
+        fingerprint: row.get(2)?,
+        direction: if row.get::<_, i64>(3)? == 0 {
+            MessageDirection::Received
+        } else {
+            MessageDirection::Sent
+        },
+        timestamp: row.get(4)?,
+        message_type: row.get::<_, i64>(5)?.into(),
+        plaintext: row.get(6)?,
+        delivery_status: row.get::<_, i64>(7)?.into(),
+        was_prekey_message: row.get(8)?,
+        session_established: row.get(9)?,
+    })
+}
+
+/// Get every received message that was not deleted, in the order in which they arrived
+///
+/// Apps that delete messages once they are handled can use this after a restart to find the rest.
+///
+/// # Arguments
+/// * `conn` - SQLite database connection
+pub fn get_received_messages(conn: &Connection) -> Result<Vec<StoredMessage>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.conversation_id, c.fingerprint, m.direction, m.timestamp,
+                m.message_type, m.content, m.delivery_status, m.was_prekey_message,
+                m.session_established
+         FROM messages m
+         JOIN conversations c ON m.conversation_id = c.id
+         WHERE m.direction = 0
+         ORDER BY m.id",
+    )?;
+    let messages =
+        stmt.query_map([], read_stored_message)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(messages)
 }
 
 /// Get messages for a conversation (paginated, newest first)
@@ -538,7 +563,7 @@ pub fn mark_conversation_read(conn: &Connection, fingerprint: &str) -> Result<()
 /// # Arguments
 /// * `conn` - SQLite database connection
 /// * `fingerprint` - Contact fingerprint
-/// * `up_to_timestamp` - Timestamp in seconds since UNIX epoch
+/// * `up_to_timestamp` - Timestamp in milliseconds since UNIX epoch
 pub fn mark_conversation_read_up_to(
     conn: &Connection,
     fingerprint: &str,
@@ -569,11 +594,28 @@ pub fn mark_conversation_read_up_to(
 
 /// Delete a specific message
 ///
+/// Lowers the unread count if fewer received messages than that remain.
+///
 /// # Arguments
 /// * `conn` - SQLite database connection
 /// * `message_id` - Message ID
 pub fn delete_message(conn: &Connection, message_id: i64) -> Result<()> {
+    let conversation_id: Option<i64> = conn
+        .query_row("SELECT conversation_id FROM messages WHERE id = ?1", [message_id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let Some(conversation_id) = conversation_id else {
+        return Ok(());
+    };
+
     conn.execute("DELETE FROM messages WHERE id = ?1", [message_id])?;
+    conn.execute(
+        "UPDATE conversations SET unread_count = MIN(unread_count, (
+             SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND direction = 0
+         )) WHERE id = ?1",
+        [conversation_id],
+    )?;
     Ok(())
 }
 
@@ -583,17 +625,13 @@ pub fn delete_message(conn: &Connection, message_id: i64) -> Result<()> {
 /// * `conn` - SQLite database connection
 /// * `fingerprint` - Contact fingerprint
 pub fn delete_conversation(conn: &Connection, fingerprint: &str) -> Result<()> {
-    let conversation_id_result: std::result::Result<i64, rusqlite::Error> = conn.query_row(
-        "SELECT id FROM conversations WHERE fingerprint = ?1",
+    conn.execute(
+        "DELETE FROM messages WHERE conversation_id IN (
+             SELECT id FROM conversations WHERE fingerprint = ?1
+         )",
         [fingerprint],
-        |row| row.get(0),
-    );
-
-    if let Ok(id) = conversation_id_result {
-        conn.execute("DELETE FROM messages WHERE conversation_id = ?1", [id])?;
-        conn.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
-    }
-
+    )?;
+    conn.execute("DELETE FROM conversations WHERE fingerprint = ?1", [fingerprint])?;
     Ok(())
 }
 
@@ -784,6 +822,32 @@ mod tests {
 
         let result = get_message(&conn, msg_id);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn deleting_unread_messages_lowers_the_unread_count() {
+        let conn = create_test_db();
+        let alice_fp = contact_manager::generate_fingerprint(b"alice_key", "test_salt", "");
+        let first = store_incoming_message(&conn, &alice_fp, 1000, b"1", false, false).unwrap();
+        let second = store_incoming_message(&conn, &alice_fp, 2000, b"2", false, false).unwrap();
+        store_outgoing_message(&conn, &alice_fp, 3000, b"Reply").unwrap();
+
+        delete_message(&conn, first).unwrap();
+        assert_eq!(get_unread_count(&conn, &alice_fp).unwrap(), 1);
+
+        delete_message(&conn, second).unwrap();
+        assert_eq!(get_unread_count(&conn, &alice_fp).unwrap(), 0);
+    }
+
+    #[test]
+    fn message_that_arrives_late_does_not_move_its_conversation_back() {
+        let conn = create_test_db();
+        let alice_fp = contact_manager::generate_fingerprint(b"alice_key", "test_salt", "");
+
+        store_incoming_message(&conn, &alice_fp, 2000, b"New", false, false).unwrap();
+        store_incoming_message(&conn, &alice_fp, 1000, b"Old", false, false).unwrap();
+
+        assert_eq!(get_conversations(&conn, false).unwrap()[0].last_message_timestamp, 2000);
     }
 
     #[test]

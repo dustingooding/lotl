@@ -5,10 +5,15 @@ use crate::error::{LotlError, Result};
 use crate::integrations::nostr::{
     envelope,
     identity::{self, NostrIdentityBinding},
+    savepoint::Savepoint,
     storage,
-    types::{NostrBundleInfo, NostrConfig, NostrDecryptResult, NostrKeys, NostrUnwrapResult},
+    types::{
+        NostrBundleInfo, NostrConfig, NostrDecryptResult, NostrKeys, NostrReceiveResult,
+        NostrUnwrapResult,
+    },
     wire::{self, NostrBundle, NostrContent, NostrMessage, NostrSender},
 };
+use crate::message_history;
 use crate::Lotl;
 use libsignal_protocol::{IdentityKey, IdentityKeyPair, PreKeySignalMessage};
 use nostr::{EventId, JsonUtil, PublicKey};
@@ -110,7 +115,43 @@ impl Lotl {
         Ok(envelope::seal(&payload, recipient)?.as_json())
     }
 
-    /// Unwraps a gift-wrap event and decrypts the message inside
+    /// Unwraps a gift-wrap event and stores its message as unread in the message history
+    ///
+    /// An event can be decrypted only once. Everything therefore happens together or not at all:
+    /// after an error or a crash, the event counts as not received, and can be received again when
+    /// a relay delivers it again.
+    ///
+    /// The message stays in the [`message_history`] until the app deletes it. Apps that do not keep
+    /// a history can find messages they have not handled yet with
+    /// [`get_received_messages`](message_history::get_received_messages).
+    ///
+    /// May be called inside a transaction that the app has started on [`connection`](Self::connection).
+    /// Other threads must not use that connection meanwhile, because an error would undo their
+    /// changes too.
+    ///
+    /// # Errors
+    /// Returns an error for the same reasons as [`unwrap_from_nostr`](Self::unwrap_from_nostr), or
+    /// if the message cannot be stored
+    pub async fn receive_from_nostr(
+        &mut self,
+        event_json: &str,
+        config: &NostrConfig,
+    ) -> Result<NostrReceiveResult> {
+        let savepoint = Savepoint::begin(self.connection())?;
+        let message = match self.unwrap_from_nostr(event_json, config).await? {
+            NostrUnwrapResult::Message(message) => message,
+            NostrUnwrapResult::AlreadyProcessed => return Ok(NostrReceiveResult::AlreadyProcessed),
+            NostrUnwrapResult::NotLotl => return Ok(NostrReceiveResult::NotLotl),
+        };
+        let history_id = self.store_in_history(&message)?;
+        savepoint.commit()?;
+        Ok(NostrReceiveResult::Message { history_id, message })
+    }
+
+    /// Unwraps a gift-wrap event and decrypts the message inside, without storing it
+    ///
+    /// The event counts as processed afterwards, so the message is lost if the app stops before it
+    /// has handled it. [`receive_from_nostr`](Self::receive_from_nostr) avoids that.
     ///
     /// The sender is recorded as a contact only after their message decrypts successfully.
     /// Gift wraps that hold something other than a lotl message for us are not errors, because
@@ -134,8 +175,10 @@ impl Lotl {
             return Ok(NostrUnwrapResult::NotLotl);
         };
 
+        let savepoint = Savepoint::begin(self.connection())?;
         let message = self.decrypt_from_nostr(&payload, config).await?;
         self.record_processed_event(&event.id)?;
+        savepoint.commit()?;
         Ok(NostrUnwrapResult::Message(message))
     }
 
@@ -198,6 +241,7 @@ impl Lotl {
         let nostr_public_key = binding.verify(sender_identity, config)?;
 
         let fingerprint = self.fingerprint_of(sender_identity);
+        let session_established = !self.has_session(fingerprint.clone());
         let content = self.decrypt_content(&fingerprint, ciphertext).await?;
 
         let is_new_contact = self.lookup_contact(&fingerprint)?.is_none();
@@ -208,6 +252,8 @@ impl Lotl {
             plaintext: content.plaintext,
             pre_key_consumed: prekey_message.pre_key_id().is_some(),
             is_new_contact,
+            was_prekey_message: true,
+            session_established,
             sent_at_ms: content.sent_at_ms,
         })
     }
@@ -233,6 +279,8 @@ impl Lotl {
             plaintext: content.plaintext,
             pre_key_consumed: false,
             is_new_contact: false,
+            was_prekey_message: false,
+            session_established: false,
             sent_at_ms: content.sent_at_ms,
         })
     }
@@ -242,7 +290,23 @@ impl Lotl {
         fingerprint: &str,
         ciphertext: &[u8],
     ) -> Result<NostrContent> {
-        wire::decode(&self.decrypt(fingerprint.to_string(), ciphertext).await?)
+        let content: NostrContent =
+            wire::decode(&self.decrypt(fingerprint.to_string(), ciphertext).await?)?;
+        let now_ms = unix_time()?.as_millis() as u64;
+        Ok(NostrContent { sent_at_ms: content.sent_at_ms.min(now_ms), ..content })
+    }
+
+    fn store_in_history(&self, message: &NostrDecryptResult) -> Result<i64> {
+        let conn = self.connection();
+        let conn = conn.lock().unwrap();
+        message_history::store_incoming_message(
+            &conn,
+            &message.fingerprint,
+            message.sent_at_ms as i64,
+            &message.plaintext,
+            message.was_prekey_message,
+            message.session_established,
+        )
     }
 
     fn recipient_nostr_key(&self, fingerprint: &str) -> Result<PublicKey> {
@@ -284,7 +348,7 @@ impl Lotl {
         Ok(fingerprint)
     }
 
-    fn fingerprint_of(&self, identity_key: &IdentityKey) -> String {
+    pub(super) fn fingerprint_of(&self, identity_key: &IdentityKey) -> String {
         generate_fingerprint(
             &identity_key.serialize(),
             &self.config().fingerprint_salt,
@@ -305,20 +369,20 @@ impl Lotl {
     }
 }
 
-fn unix_time() -> Result<Duration> {
+pub(super) fn unix_time() -> Result<Duration> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| LotlError::Crypto(format!("System time error: {}", e)))
 }
 
-struct VerifiedBundle {
-    identity_key: IdentityKey,
-    nostr_public_key: PublicKey,
+pub(super) struct VerifiedBundle {
+    pub identity_key: IdentityKey,
+    pub nostr_public_key: PublicKey,
     prekey_bundle: Vec<u8>,
 }
 
 impl VerifiedBundle {
-    fn decode(bytes: &[u8], config: &NostrConfig) -> Result<Self> {
+    pub fn decode(bytes: &[u8], config: &NostrConfig) -> Result<Self> {
         let NostrBundle { binding, prekey_bundle } = wire::decode(bytes)?;
         let identity_key = IdentityKey::decode(&Lotl::identity_key_from_bundle(&prekey_bundle)?)?;
         let nostr_public_key = binding.verify(&identity_key, config)?;
@@ -354,6 +418,36 @@ mod tests {
 
         let error = bob.decrypt_from_nostr(&forged, &config).await.err().unwrap();
         assert!(error.to_string().contains("missing its Nostr identity binding"));
+    }
+
+    #[tokio::test]
+    async fn sender_cannot_date_a_message_in_the_future() {
+        let config = NostrConfig::default();
+        let in_memory = || Config { db_path: ":memory:".to_string(), ..Default::default() };
+        let mut alice = Lotl::new(in_memory()).await.unwrap();
+        let mut bob = Lotl::new(in_memory()).await.unwrap();
+        let bob_bundle = bob.generate_nostr_bundle(&config).await.unwrap().bytes;
+        let bob_fingerprint = alice.process_nostr_bundle(&bob_bundle, None, &config).await.unwrap();
+
+        for (claimed, is_kept) in [(u64::MAX, false), (1_000, true)] {
+            let content =
+                wire::encode(&NostrContent { sent_at_ms: claimed, plaintext: b"hi".to_vec() });
+            let payload = wire::encode(&NostrMessage {
+                sender: NostrSender::Introduced(
+                    NostrIdentityBinding::create(&alice.local_identity().unwrap(), &config)
+                        .unwrap(),
+                ),
+                ciphertext: alice
+                    .encrypt(bob_fingerprint.clone(), &content.unwrap())
+                    .await
+                    .unwrap(),
+            });
+
+            let message = bob.decrypt_from_nostr(&payload.unwrap(), &config).await.unwrap();
+
+            assert!(message.sent_at_ms <= unix_time().unwrap().as_millis() as u64);
+            assert_eq!(message.sent_at_ms == claimed, is_kept);
+        }
     }
 
     #[tokio::test]

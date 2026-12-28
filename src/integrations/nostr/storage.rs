@@ -6,7 +6,9 @@
 #[cfg(feature = "nostr")]
 use crate::error::Result;
 #[cfg(feature = "nostr")]
-use rusqlite::Connection;
+use crate::integrations::nostr::types::NostrBundleInfo;
+#[cfg(feature = "nostr")]
+use rusqlite::{Connection, OptionalExtension};
 #[cfg(feature = "nostr")]
 use std::time::Duration;
 
@@ -19,12 +21,30 @@ use std::time::Duration;
 #[cfg(feature = "nostr")]
 const PROCESSED_EVENT_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
+/// How many announcements are remembered, not counting those from contacts
+///
+/// Anyone can publish announcements under any number of keys, so there must be a limit.
+#[cfg(feature = "nostr")]
+const MAX_REMEMBERED_ANNOUNCEMENTS: i64 = 10_000;
+
+/// Identifies an announcement and its place in the order of its author's announcements
+#[cfg(feature = "nostr")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AnnouncementRecord {
+    pub author: String,
+    pub event_id: String,
+    pub created_at: u64,
+}
+
 /// Initializes Nostr-specific database tables
 ///
 /// Creates the nostr_identities table with a foreign key relationship
 /// to the contacts table. This ensures Nostr identities are automatically
-/// cleaned up when contacts are deleted. Also creates the
-/// nostr_processed_events table, which detects redelivered events.
+/// cleaned up when contacts are deleted. Also creates these tables:
+/// - nostr_processed_events detects redelivered events
+/// - nostr_bundle_announcements holds the latest announcement from each author
+/// - nostr_own_bundles holds which of our keys were announced last
+/// - nostr_message_sync holds the time of the last sync
 ///
 /// # Arguments
 /// * `conn` - SQLite database connection
@@ -60,6 +80,38 @@ pub fn init_nostr_tables(conn: &Connection) -> Result<()> {
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_nostr_processed_events_processed_at
          ON nostr_processed_events(processed_at)",
+        [],
+    )?;
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS nostr_bundle_announcements (
+            position INTEGER PRIMARY KEY AUTOINCREMENT,
+            bundle_tag TEXT NOT NULL,
+            author TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            UNIQUE (bundle_tag, author)
+        )",
+        [],
+    )?;
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS nostr_own_bundles (
+            bundle_tag TEXT PRIMARY KEY,
+            author TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            signed_pre_key_id INTEGER NOT NULL,
+            kyber_pre_key_id INTEGER NOT NULL,
+            is_accepted INTEGER NOT NULL DEFAULT 0
+        )",
+        [],
+    )?;
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS nostr_message_sync (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            synced_at INTEGER NOT NULL
+        )",
         [],
     )?;
 
@@ -179,6 +231,126 @@ pub(crate) fn record_processed_event(conn: &Connection, event_id: &str, now: u64
         rusqlite::params![event_id, now as i64],
     )?;
     Ok(())
+}
+
+/// Retrieves the announcement that [`record_announcement`] stored last for an author
+#[cfg(feature = "nostr")]
+pub(crate) fn get_latest_announcement(
+    conn: &Connection,
+    bundle_tag: &str,
+    author: &str,
+) -> Result<Option<AnnouncementRecord>> {
+    let record = conn
+        .query_row(
+            "SELECT author, event_id, created_at FROM nostr_bundle_announcements
+             WHERE bundle_tag = ?1 AND author = ?2",
+            [bundle_tag, author],
+            |row| {
+                Ok(AnnouncementRecord {
+                    author: row.get(0)?,
+                    event_id: row.get(1)?,
+                    created_at: row.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(record)
+}
+
+/// Remembers an announcement as the latest from its author, and forgets the oldest from strangers
+#[cfg(feature = "nostr")]
+pub(crate) fn record_announcement(
+    conn: &Connection,
+    bundle_tag: &str,
+    announcement: &AnnouncementRecord,
+) -> Result<()> {
+    let AnnouncementRecord { author, event_id, created_at } = announcement;
+    if get_latest_announcement(conn, bundle_tag, author)?.as_ref() == Some(announcement) {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO nostr_bundle_announcements
+         (bundle_tag, author, event_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![bundle_tag, author, event_id, created_at],
+    )?;
+    conn.execute(
+        "DELETE FROM nostr_bundle_announcements
+         WHERE position <= ?1 AND author NOT IN (SELECT nostr_pubkey FROM nostr_identities)",
+        [conn.last_insert_rowid() - MAX_REMEMBERED_ANNOUNCEMENTS],
+    )?;
+    Ok(())
+}
+
+/// Remembers which keys our latest announcement holds, which no relay has accepted yet
+#[cfg(feature = "nostr")]
+pub(crate) fn store_own_bundle(
+    conn: &Connection,
+    bundle_tag: &str,
+    announcement: &AnnouncementRecord,
+    bundle: &NostrBundleInfo,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO nostr_own_bundles
+         (bundle_tag, author, event_id, signed_pre_key_id, kyber_pre_key_id)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            bundle_tag,
+            announcement.author,
+            announcement.event_id,
+            bundle.signed_pre_key_id,
+            bundle.kyber_pre_key_id
+        ],
+    )?;
+    Ok(())
+}
+
+/// Forgets our latest announcement, because it was withdrawn
+#[cfg(feature = "nostr")]
+pub(crate) fn delete_own_bundle(conn: &Connection, bundle_tag: &str) -> Result<()> {
+    conn.execute("DELETE FROM nostr_own_bundles WHERE bundle_tag = ?1", [bundle_tag])?;
+    Ok(())
+}
+
+/// Records that a relay holds an announcement. Does nothing if it is not our latest one.
+#[cfg(feature = "nostr")]
+pub(crate) fn mark_own_bundle_accepted(conn: &Connection, event_id: &str) -> Result<()> {
+    conn.execute("UPDATE nostr_own_bundles SET is_accepted = 1 WHERE event_id = ?1", [event_id])?;
+    Ok(())
+}
+
+/// Checks whether a relay accepted a bundle that holds our newest keys
+#[cfg(feature = "nostr")]
+pub(crate) fn is_own_bundle_current(
+    conn: &Connection,
+    bundle_tag: &str,
+    author: &str,
+) -> Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT 1 FROM nostr_own_bundles
+         WHERE bundle_tag = ?1 AND author = ?2 AND is_accepted = 1
+           AND signed_pre_key_id = (SELECT MAX(id) FROM signed_pre_keys)
+           AND kyber_pre_key_id = (SELECT MAX(id) FROM kyber_pre_keys)",
+    )?;
+    Ok(stmt.exists([bundle_tag, author])?)
+}
+
+/// Stores the time of the last sync, in seconds since the Unix epoch
+#[cfg(feature = "nostr")]
+pub(crate) fn store_sync_time(conn: &Connection, synced_at: u64) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO nostr_message_sync (id, synced_at) VALUES (1, ?1)",
+        [synced_at],
+    )?;
+    Ok(())
+}
+
+/// Retrieves the time stored by [`store_sync_time`]
+#[cfg(feature = "nostr")]
+pub(crate) fn get_sync_time(conn: &Connection) -> Result<Option<u64>> {
+    let synced_at = conn
+        .query_row("SELECT synced_at FROM nostr_message_sync WHERE id = 1", [], |row| row.get(0))
+        .optional()?;
+    Ok(synced_at)
 }
 
 #[cfg(all(test, feature = "nostr"))]
@@ -367,5 +539,37 @@ mod tests {
         assert!(!is_event_processed(&conn, "expired").unwrap());
         assert!(is_event_processed(&conn, "recent").unwrap());
         assert!(is_event_processed(&conn, "new").unwrap());
+    }
+
+    #[test]
+    fn announcements_from_strangers_are_forgotten_when_there_are_too_many() {
+        let conn = setup_test_db();
+        insert_test_contact(&conn, "fingerprint");
+        store_nostr_identity(&conn, "fingerprint", "contact", "test_context").unwrap();
+        let record = |author: &str| {
+            let announcement = AnnouncementRecord {
+                author: author.to_string(),
+                event_id: "event".to_string(),
+                created_at: 1_000,
+            };
+            record_announcement(&conn, "tag", &announcement).unwrap();
+        };
+        let is_remembered =
+            |author| get_latest_announcement(&conn, "tag", author).unwrap().is_some();
+        record("contact");
+        record("first");
+        record("second");
+        conn.execute(
+            "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'nostr_bundle_announcements'",
+            [MAX_REMEMBERED_ANNOUNCEMENTS + 1],
+        )
+        .unwrap();
+
+        record("newest");
+
+        assert!(is_remembered("contact"));
+        assert!(!is_remembered("first"));
+        assert!(is_remembered("second"));
+        assert!(is_remembered("newest"));
     }
 }
