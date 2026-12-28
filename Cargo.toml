@@ -1,6 +1,6 @@
 [package]
 name = "lotl"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.89.0"
 authors = ["lotl contributors"]
@@ -61,6 +61,9 @@ hkdf = "0.12"
 # Nostr protocol implementation (optional)
 nostr = { version = "0.35", optional = true }
 
+# Version requirements of Nostr bundle announcements (optional)
+semver = { version = "1.0", optional = true }
+
 # JSON support
 serde_json = "1.0"
 
@@ -89,7 +92,7 @@ tempfile = "3.14"
 
 [features]
 default = []
-nostr = ["dep:nostr"]
+nostr = ["dep:nostr", "dep:semver"]
 
 [workspace]
 resolver = "2"

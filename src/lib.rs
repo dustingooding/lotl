@@ -70,8 +70,9 @@ pub use crate::types::{
 
 #[cfg(feature = "nostr")]
 pub use crate::integrations::nostr::{
-    NostrBundleInfo, NostrConfig, NostrDecryptResult, NostrKeys, NostrUnwrapResult,
-    NOSTR_TIMESTAMP_JITTER,
+    NostrAnnouncement, NostrBundleAnnouncement, NostrBundleInfo, NostrConfig, NostrDecryptResult,
+    NostrKeys, NostrPublishedBundle, NostrReceiveResult, NostrUnwrapResult,
+    NostrVersionRequirement, NOSTR_TIMESTAMP_JITTER,
 };
 
 /// Main API entry point for lotl
@@ -764,7 +765,7 @@ impl Lotl {
     ///
     /// # Returns
     ///
-    /// The lotl version string embedded in the bundle (e.g., "0.4.0")
+    /// The lotl version string embedded in the bundle (e.g., "0.5.0")
     ///
     /// # Errors
     ///
@@ -777,7 +778,7 @@ impl Lotl {
     /// # fn example(bundle: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     /// let version = Lotl::bundle_version(bundle)?;
     /// // Check if major version matches (semver compatibility)
-    /// if !version.starts_with("0.4.") {
+    /// if !version.starts_with("0.5.") {
     ///     return Err("Incompatible bundle version".into());
     /// }
     /// # Ok(())
@@ -810,7 +811,7 @@ mod tests {
 
     #[test]
     fn test_version() {
-        assert_eq!(version(), "0.4.0");
+        assert_eq!(version(), "0.5.0");
     }
 
     #[tokio::test]

@@ -53,8 +53,8 @@ just build-android-release
 
 ## Nostr Transport
 
-With the `nostr` feature, `wrap_for_nostr` returns an event to publish and `unwrap_from_nostr`
-reads one received from a relay.
+With the `nostr` feature, `wrap_for_nostr` returns an event to publish and `receive_from_nostr`
+reads one received from a relay. Connecting to relays is up to the app.
 
 - **Contents** are protected by the Signal session, which is forward secret once the recipient has
   replied (see [Prekey bundles](#prekey-bundles)).
@@ -62,6 +62,19 @@ reads one received from a relay.
   see the recipient, the approximate size, and a timestamp moved up to 2 days into the past.
 - **Limit:** the envelope is not forward secret. If a recipient's Nostr key leaks, recorded events
   reveal who sent them, but not what they say.
+
+### Receiving messages
+
+An event can be decrypted only once, so `receive_from_nostr` decrypts it and stores its message in
+`message_history` in one transaction. If anything fails, the event counts as not received and can
+be received again when a relay redelivers it.
+
+- **Apps with a history** use the returned `history_id`, the unread counts, and
+  `mark_conversation_read`.
+- **Apps without a history** call `delete_message` once a message was handled. After a restart,
+  `get_received_messages` returns the remaining ones, oldest first.
+- `unwrap_from_nostr` does not store the message. If the app stops before it has handled the
+  message, the message is lost.
 
 ### Prekey bundles
 
@@ -77,12 +90,29 @@ leaves out the one-time prekey, which only the first of them could use.
 - **Republishing:** publish a new bundle when maintenance reports a rotated signed or Kyber prekey,
   or when a received message has `pre_key_consumed` set (its sender used a bundle from lotl 0.3.0).
 - **Limit:** a session opened with a prekey that has since been deleted cannot be read.
-  `unwrap_from_nostr` returns an error, but the sender is not told.
+  `receive_from_nostr` returns an error, but the sender is not told.
+
+### Bundle announcements
+
+`announce_nostr_bundle` creates the event that publishes a bundle, and `withdraw_nostr_bundle` the
+one that withdraws it. Pass the tags that recipients of your app expect, such as its version.
+
+Pass announcements from relays to `read_nostr_announcement`. It checks the signature, the author,
+the version that the app requires, and that no newer announcement from the same author was read
+before. Relays can therefore not forge a withdrawal or bring back an old bundle. They can still hold
+back an announcement, and an old bundle is noticed only if its replacement was read on this device.
+
+Report accepted announcements with `record_nostr_announcement_accepted`. `is_nostr_bundle_current`
+then tells whether a new announcement is needed, even if the app stopped between rotating a key and
+publishing it.
 
 ### Subscriptions
 
-Subscriptions must reach back `NOSTR_TIMESTAMP_JITTER` further than the last connection. Relays
-therefore deliver some events twice; repeats are reported as `AlreadyProcessed`.
+Use `nostr_subscription_start` as the `since` value of a message subscription, and call
+`record_nostr_sync` with the time at which it was opened once a relay has delivered all stored
+events. The start lies `NOSTR_TIMESTAMP_JITTER` before the last sync, because public timestamps are
+moved into the past. Relays therefore deliver some events twice; repeats are reported as
+`AlreadyProcessed`.
 
 ## Development Workflow
 

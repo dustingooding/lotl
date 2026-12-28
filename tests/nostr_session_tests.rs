@@ -1,76 +1,18 @@
 //! Tests for Signal Protocol sessions carried over Nostr
 #![cfg(feature = "nostr")]
 
+mod common;
+
 use base64::{engine::general_purpose::STANDARD, Engine};
+use common::{age_first_prekeys, establish_session, now_ms, Peer, TestResult};
 use hkdf::{
     hmac::{Hmac, Mac},
     Hkdf,
 };
-use libsignal_protocol::{
-    GenericSignedPreKey, KyberPreKeyRecord, KyberPreKeyStore, SignedPreKeyRecord,
-    SignedPreKeyStore, Timestamp as KeyTimestamp,
-};
-use lotl::storage_trait::SignalStorageContainer;
-use lotl::{Config, Lotl, NostrConfig, NostrDecryptResult, NostrUnwrapResult};
+use lotl::{Lotl, NostrUnwrapResult};
 use nostr::{nips::nip44, Event, EventBuilder, JsonUtil, Keys, Kind, PublicKey, Tag, Timestamp};
 use sha2::Sha256;
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tempfile::TempDir;
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-struct Peer {
-    lotl: Lotl,
-    nostr: NostrConfig,
-    pubkey: String,
-    _temp_dir: TempDir,
-}
-
-impl Peer {
-    async fn new() -> Self {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("test.db").to_str().unwrap().to_string();
-        let lotl = Lotl::new(Config { db_path, ..Default::default() }).await.unwrap();
-        let nostr = NostrConfig::default();
-        let pubkey = lotl.derive_nostr_keypair(&nostr).unwrap().public_key.to_hex();
-        Self { lotl, nostr, pubkey, _temp_dir: temp_dir }
-    }
-
-    async fn bundle(&mut self) -> Vec<u8> {
-        self.lotl.generate_nostr_bundle(&self.nostr).await.unwrap().bytes
-    }
-
-    async fn connect_to(&mut self, peer: &mut Peer) -> String {
-        let bundle = peer.bundle().await;
-        self.lotl.process_nostr_bundle(&bundle, None, &self.nostr).await.unwrap()
-    }
-
-    async fn wrap(&mut self, fingerprint: &str, plaintext: &[u8]) -> String {
-        self.lotl.wrap_for_nostr(fingerprint, plaintext, &self.nostr).await.unwrap()
-    }
-
-    async fn unwrap(&mut self, event_json: &str) -> lotl::error::Result<NostrUnwrapResult> {
-        self.lotl.unwrap_from_nostr(event_json, &self.nostr).await
-    }
-
-    async fn receive(&mut self, event_json: &str) -> NostrDecryptResult {
-        match self.unwrap(event_json).await.unwrap() {
-            NostrUnwrapResult::Message(message) => message,
-            _ => panic!("expected a message"),
-        }
-    }
-}
-
-/// Completes a round trip, so that later messages from `alice` no longer open a session
-async fn establish_session(alice: &mut Peer, bob: &mut Peer) -> String {
-    let bob_fingerprint = alice.connect_to(bob).await;
-    let opening = alice.wrap(&bob_fingerprint, b"hello").await;
-    let alice_fingerprint = bob.receive(&opening).await.fingerprint;
-    let reply = bob.wrap(&alice_fingerprint, b"hi").await;
-    alice.receive(&reply).await;
-    bob_fingerprint
-}
 
 fn gift_wrap(recipient: &str, content: &[u8]) -> String {
     let keys = Keys::generate();
@@ -100,26 +42,6 @@ fn authenticated_empty_nip44(keys: &Keys, recipient: &PublicKey) -> String {
     mac.update(&nonce);
 
     STANDARD.encode([&[2u8][..], &nonce, &mac.finalize().into_bytes()].concat())
-}
-
-/// Backdates the prekeys that a new `peer` starts with
-async fn age_first_prekeys(peer: &mut Peer, days: u64) -> TestResult {
-    let created = KeyTimestamp::from_epoch_millis(now_ms() - days * 24 * 60 * 60 * 1000);
-    let storage = peer.lotl.storage_mut().unwrap();
-
-    let signed = storage.signed_pre_key_store().get_signed_pre_key(1.into()).await?;
-    let aged =
-        SignedPreKeyRecord::new(1.into(), created, &signed.key_pair()?, &signed.signature()?);
-    storage.signed_pre_key_store().save_signed_pre_key(1.into(), &aged).await?;
-
-    let kyber = storage.kyber_pre_key_store().get_kyber_pre_key(1.into()).await?;
-    let aged = KyberPreKeyRecord::new(1.into(), created, &kyber.key_pair()?, &kyber.signature()?);
-    storage.kyber_pre_key_store().save_kyber_pre_key(1.into(), &aged).await?;
-    Ok(())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
 }
 
 #[tokio::test]
