@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{establish_session, Peer, TestResult};
+use common::{age_first_prekeys, establish_session, Peer, TestResult};
 use lotl::message_history::{
     delete_conversation, delete_message, get_conversations, get_message, get_received_messages,
     get_unread_count, StoredMessage,
@@ -244,7 +244,57 @@ async fn deleting_a_conversation_leaves_nothing_of_it_in_the_history() -> TestRe
     Ok(())
 }
 
-/// Version 0.5.0 only added tables, so a database without them equals one from 0.4.0
+/// Relays may deliver everything again long after the record of processed events has expired
+#[tokio::test]
+async fn messages_are_not_repeated_after_their_events_were_forgotten() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
+    let bob_fingerprint = alice.connect_to(&mut bob).await;
+    let alice_fingerprint = alice.lotl.get_fingerprint()?;
+    let (mut for_alice, mut for_bob) = (Vec::new(), Vec::new());
+    for _ in 0..10 {
+        for _ in 0..2 {
+            let event = alice.wrap(&bob_fingerprint, b"question").await;
+            receive(&mut bob, &event).await;
+            for_bob.push(event);
+        }
+        let event = bob.wrap(&alice_fingerprint, b"answer").await;
+        receive(&mut alice, &event).await;
+        for_alice.push(event);
+    }
+
+    for (peer, events) in [(&mut alice, &for_alice), (&mut bob, &for_bob)] {
+        peer.execute("DELETE FROM nostr_processed_events");
+        for event in events {
+            let result = try_receive(peer, event).await;
+            assert!(!matches!(result, Ok(NostrReceiveResult::Message { .. })));
+        }
+        assert_eq!(received_messages(peer).len(), events.len());
+    }
+
+    let event = alice.wrap(&bob_fingerprint, b"still works").await;
+    assert_eq!(receive(&mut bob, &event).await.1.plaintext, b"still works");
+    Ok(())
+}
+
+/// Without key maintenance, old prekeys can still open a session whose messages were read
+#[tokio::test]
+async fn opening_message_is_remembered_while_its_prekey_exists() -> TestResult {
+    let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
+    age_first_prekeys(&mut bob, 60).await?;
+    let bob_fingerprint = alice.connect_to(&mut bob).await;
+    let opening = alice.wrap(&bob_fingerprint, b"opening").await;
+    let (_, message) = receive(&mut bob, &opening).await;
+    bob.execute("UPDATE nostr_processed_events SET processed_at = processed_at - 40 * 86400");
+    let next = alice.wrap(&bob_fingerprint, b"next").await;
+    receive(&mut bob, &next).await;
+
+    bob.lotl.delete_session(message.fingerprint).await?;
+
+    assert!(matches!(try_receive(&mut bob, &opening).await?, NostrReceiveResult::AlreadyProcessed));
+    Ok(())
+}
+
+/// Later versions only added tables, so a database without them equals one from 0.4.0
 #[tokio::test]
 async fn database_from_version_0_4_0_keeps_working() -> TestResult {
     let (mut alice, mut bob) = (Peer::new().await, Peer::new().await);
@@ -252,13 +302,14 @@ async fn database_from_version_0_4_0_keeps_working() -> TestResult {
     let event = alice.wrap(&bob_fingerprint, b"after the update").await;
 
     bob.execute(
-        "DROP TABLE nostr_bundle_announcements; DROP TABLE nostr_own_bundles;
-         DROP TABLE nostr_message_sync",
+        "DROP TABLE nostr_bundle_announcements; DROP TABLE nostr_accepted_announcements;
+         DROP TABLE nostr_own_announcements; DROP TABLE nostr_relay_announcements;
+         DROP TABLE nostr_relay_syncs; DROP TABLE nostr_outgoing_messages",
     );
     bob.restart().await;
 
     assert_eq!(receive(&mut bob, &event).await.1.plaintext, b"after the update");
-    assert_eq!(bob.lotl.nostr_subscription_start()?, None);
+    assert_eq!(bob.lotl.nostr_subscription_start("wss://relay.example")?, None);
     bob.lotl.announce_nostr_bundle(&[], &bob.nostr).await?;
     Ok(())
 }

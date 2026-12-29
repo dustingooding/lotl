@@ -5,11 +5,13 @@
 
 use crate::error::{LotlError, Result};
 use crate::integrations::nostr::{
+    relay::normalize_url,
+    savepoint::Savepoint,
     session::{unix_time, VerifiedBundle},
-    storage::{self, AnnouncementRecord},
+    storage::{self, AnnouncedKeys, AnnouncementRecord, OwnAnnouncement},
     types::{
-        NostrAnnouncement, NostrBundleAnnouncement, NostrConfig, NostrPublishedBundle,
-        NostrVersionRequirement,
+        NostrAnnouncement, NostrBundleAnnouncement, NostrBundleInfo, NostrBundleState, NostrConfig,
+        NostrPublishedBundle, NostrVersionRequirement,
     },
 };
 use crate::Lotl;
@@ -26,6 +28,9 @@ const MAX_FUTURE: Duration = Duration::from_secs(10 * 60);
 impl Lotl {
     /// Generates a prekey bundle and the event that publishes it
     ///
+    /// Every relay needs the new event. To publish an existing one to another relay, use
+    /// [`nostr_announcement_for_relay`](Self::nostr_announcement_for_relay) instead.
+    ///
     /// # Arguments
     /// * `app_tags` - Tags to add to the event, such as the version of the app. Recipients that
     ///   require a version ignore bundles without that tag.
@@ -38,37 +43,83 @@ impl Lotl {
         config: &NostrConfig,
     ) -> Result<NostrBundleAnnouncement> {
         let bundle = self.generate_nostr_bundle(config).await?;
-        let event = self.sign_announcement(&STANDARD.encode(&bundle.bytes), app_tags, config)?;
+        let content = STANDARD.encode(&bundle.bytes);
+        let event_json = self.create_announcement(&content, app_tags, Some(&bundle), config)?;
+        Ok(NostrBundleAnnouncement { event_json, bundle })
+    }
 
-        let conn = self.connection();
-        let conn = conn.lock().unwrap();
-        storage::store_own_bundle(&conn, &config.bundle_tag, &(&event).into(), &bundle)?;
-        Ok(NostrBundleAnnouncement { event_json: event.as_json(), bundle })
+    /// Tells whether the app should announce a bundle
+    ///
+    /// Call [`announce_nostr_bundle`](Self::announce_nostr_bundle) if the state is
+    /// [`NeedsReplacing`](NostrBundleState::NeedsReplacing). Check this after key maintenance and
+    /// after receiving messages. Unlike the results of those calls, the state stays the same until
+    /// a new bundle is announced, also after a restart.
+    pub fn nostr_bundle_state(&self, config: &NostrConfig) -> Result<NostrBundleState> {
+        let author = self.derive_nostr_keypair(config)?.public_key.to_hex();
+        Ok(match self.own_announcement(&author, config)? {
+            Some(OwnAnnouncement { keys: AnnouncedKeys::None, .. }) => NostrBundleState::Withdrawn,
+            Some(OwnAnnouncement { keys: AnnouncedKeys::Newest, event_json: Some(_), .. }) => {
+                NostrBundleState::Current
+            }
+            Some(_) => NostrBundleState::NeedsReplacing,
+            // 0.5 forgot the keys of a withdrawn bundle, but not that there was an announcement
+            None if self.latest_announcement(&author, config)?.is_some() => {
+                NostrBundleState::Withdrawn
+            }
+            None => NostrBundleState::NeverAnnounced,
+        })
+    }
+
+    /// Returns our bundle or withdrawal if a relay still needs it
+    ///
+    /// Call this whenever a relay is connected, and after announcing or withdrawing a bundle. It
+    /// returns the same signed event for every relay, until
+    /// [`record_nostr_announcement_accepted`](Self::record_nostr_announcement_accepted) is called
+    /// for that relay. The event is signed again only if a wrong clock dated it in the future and
+    /// no relay accepted it.
+    ///
+    /// # Arguments
+    /// * `relay` - The relay's URL. Different spellings of the same URL are recognized.
+    ///
+    /// # Returns
+    /// Event JSON, or `None` if the relay has accepted it, if nothing was ever announced, or if
+    /// the bundle [needs replacing](Self::nostr_bundle_state)
+    pub fn nostr_announcement_for_relay(
+        &self,
+        relay: &str,
+        config: &NostrConfig,
+    ) -> Result<Option<String>> {
+        let relay = normalize_url(relay)?;
+        let keys = Keys::new(self.derive_nostr_keypair(config)?.secret_key);
+        let Some(OwnAnnouncement { event_id, event_json: Some(event_json), keys: announced }) =
+            self.own_announcement(&keys.public_key().to_hex(), config)?
+        else {
+            return Ok(None);
+        };
+        if announced == AnnouncedKeys::Outdated || self.has_relay_accepted(&relay, &event_id)? {
+            return Ok(None);
+        }
+        self.correct_future_date(event_json, &keys, config).map(Some)
     }
 
     /// Records that a relay has accepted an event from
-    /// [`announce_nostr_bundle`](Self::announce_nostr_bundle) or
-    /// [`withdraw_nostr_bundle`](Self::withdraw_nostr_bundle)
-    pub fn record_nostr_announcement_accepted(&self, event_id: &str) -> Result<()> {
-        let conn = self.connection();
-        let conn = conn.lock().unwrap();
-        storage::record_announcement_accepted(&conn, event_id)
-    }
-
-    /// Checks whether a relay has accepted a bundle that holds our newest keys
+    /// [`announce_nostr_bundle`](Self::announce_nostr_bundle),
+    /// [`withdraw_nostr_bundle`](Self::withdraw_nostr_bundle) or
+    /// [`nostr_announcement_for_relay`](Self::nostr_announcement_for_relay)
     ///
-    /// If not, call [`announce_nostr_bundle`](Self::announce_nostr_bundle), unless the user has
-    /// withdrawn the bundle. Unlike the result of
-    /// [`perform_key_maintenance`](Self::perform_key_maintenance), the answer stays the same until
-    /// publishing has succeeded, also after a restart.
-    pub fn is_nostr_bundle_current(&self, config: &NostrConfig) -> Result<bool> {
-        let author = self.derive_nostr_keypair(config)?.public_key.to_hex();
+    /// Does nothing if the event is unknown or was replaced by a newer one.
+    pub fn record_nostr_announcement_accepted(&self, relay: &str, event_id: &str) -> Result<()> {
+        let relay = normalize_url(relay)?;
         let conn = self.connection();
         let conn = conn.lock().unwrap();
-        storage::is_own_bundle_current(&conn, &config.bundle_tag, &author)
+        storage::record_announcement_accepted(&conn, &relay, event_id)
     }
 
     /// Creates the event that withdraws the published bundle, so that nobody opens new sessions
+    ///
+    /// Every relay that may hold the bundle needs it, see
+    /// [`nostr_announcement_for_relay`](Self::nostr_announcement_for_relay). The bundle stays
+    /// withdrawn until the app announces a new one.
     ///
     /// # Errors
     /// Returns an error for the same tags as [`announce_nostr_bundle`](Self::announce_nostr_bundle)
@@ -77,12 +128,7 @@ impl Lotl {
         app_tags: &[Vec<String>],
         config: &NostrConfig,
     ) -> Result<String> {
-        let event = self.sign_announcement("", app_tags, config)?;
-
-        let conn = self.connection();
-        let conn = conn.lock().unwrap();
-        storage::delete_own_bundle(&conn, &config.bundle_tag)?;
-        Ok(event.as_json())
+        self.create_announcement("", app_tags, None, config)
     }
 
     /// Checks an announcement received from a relay
@@ -147,24 +193,74 @@ impl Lotl {
         })
     }
 
-    fn sign_announcement(
+    /// Signs an announcement and remembers it as our latest one
+    fn create_announcement(
         &self,
         content: &str,
         app_tags: &[Vec<String>],
+        bundle: Option<&NostrBundleInfo>,
         config: &NostrConfig,
-    ) -> Result<Event> {
+    ) -> Result<String> {
         let mut tags = vec![Tag::identifier(&config.bundle_tag)];
         for tag in app_tags {
             tags.push(parse_app_tag(tag)?);
         }
         let keys = Keys::new(self.derive_nostr_keypair(config)?.secret_key);
+        let event = self.sign_announcement(content, tags, &keys, config)?;
+        let record = AnnouncementRecord::from(&event);
+        let event_json = event.as_json();
 
-        let event = EventBuilder::new(Kind::ApplicationSpecificData, content, tags)
-            .custom_created_at(self.next_announcement_time(&keys, config)?)
-            .to_event(&keys)
-            .map_err(|e| LotlError::Crypto(format!("Failed to sign announcement: {}", e)))?;
-        self.record_announcement(&AnnouncementRecord::from(&event), config)?;
-        Ok(event)
+        let savepoint = Savepoint::begin(self.connection())?;
+        self.record_announcement(&record, config)?;
+        {
+            let conn = self.connection();
+            let conn = conn.lock().unwrap();
+            let bundle_tag = &config.bundle_tag;
+            storage::store_own_announcement(&conn, bundle_tag, &record, &event_json, bundle)?;
+        }
+        savepoint.commit()?;
+        Ok(event_json)
+    }
+
+    /// Relays refuse events from the future. If the clock ran ahead when our announcement was
+    /// created, and no relay accepted it, this replaces it by one that says the same.
+    fn correct_future_date(
+        &self,
+        event_json: String,
+        keys: &Keys,
+        config: &NostrConfig,
+    ) -> Result<String> {
+        let event = Event::from_json(&event_json).map_err(invalid_announcement)?;
+        let accepted = self.accepted_announcement_time(keys, config)?;
+        if !is_far_ahead(event.created_at.as_u64())? || is_any_far_ahead(accepted)? {
+            return Ok(event_json);
+        }
+
+        let corrected = self.sign_announcement(&event.content, event.tags, keys, config)?;
+        let event_json = corrected.as_json();
+        let savepoint = Savepoint::begin(self.connection())?;
+        self.record_announcement(&AnnouncementRecord::from(&corrected), config)?;
+        {
+            let conn = self.connection();
+            let conn = conn.lock().unwrap();
+            let event_id = corrected.id.to_hex();
+            storage::replace_own_event(&conn, &config.bundle_tag, &event_id, &event_json)?;
+        }
+        savepoint.commit()?;
+        Ok(event_json)
+    }
+
+    fn sign_announcement(
+        &self,
+        content: &str,
+        tags: Vec<Tag>,
+        keys: &Keys,
+        config: &NostrConfig,
+    ) -> Result<Event> {
+        EventBuilder::new(Kind::ApplicationSpecificData, content, tags)
+            .custom_created_at(self.next_announcement_time(keys, config)?)
+            .to_event(keys)
+            .map_err(|e| LotlError::Crypto(format!("Failed to sign announcement: {}", e)))
     }
 
     /// Relays drop an announcement that is not newer than the last, for example one that was
@@ -176,16 +272,35 @@ impl Lotl {
     fn next_announcement_time(&self, keys: &Keys, config: &NostrConfig) -> Result<Timestamp> {
         let author = keys.public_key().to_hex();
         let last = self.latest_announcement(&author, config)?.map(|last| last.created_at);
-        let accepted = {
-            let conn = self.connection();
-            let conn = conn.lock().unwrap();
-            storage::get_accepted_announcement_time(&conn, &config.bundle_tag, &author)?
-        };
+        let accepted = self.accepted_announcement_time(keys, config)?;
 
+        let is_last_ignored = is_any_far_ahead(last)? && !is_any_far_ahead(accepted)?;
+        let previous = if is_last_ignored { accepted } else { last };
         let now = unix_time()?.as_secs();
-        let is_far_ahead = |time: Option<u64>| time.is_some_and(|t| t > now + MAX_FUTURE.as_secs());
-        let previous = if is_far_ahead(last) && !is_far_ahead(accepted) { accepted } else { last };
         Ok(previous.map_or(now, |previous| now.max(previous + 1)).into())
+    }
+
+    fn accepted_announcement_time(&self, keys: &Keys, config: &NostrConfig) -> Result<Option<u64>> {
+        let author = keys.public_key().to_hex();
+        let conn = self.connection();
+        let conn = conn.lock().unwrap();
+        storage::get_accepted_announcement_time(&conn, &config.bundle_tag, &author)
+    }
+
+    fn own_announcement(
+        &self,
+        author: &str,
+        config: &NostrConfig,
+    ) -> Result<Option<OwnAnnouncement>> {
+        let conn = self.connection();
+        let conn = conn.lock().unwrap();
+        storage::get_own_announcement(&conn, &config.bundle_tag, author)
+    }
+
+    fn has_relay_accepted(&self, relay: &str, event_id: &str) -> Result<bool> {
+        let conn = self.connection();
+        let conn = conn.lock().unwrap();
+        storage::has_relay_accepted(&conn, relay, event_id)
     }
 
     fn is_announcement_outdated(
@@ -237,6 +352,14 @@ impl AnnouncementRecord {
             Ordering::Less => false,
         }
     }
+}
+
+fn is_far_ahead(time: u64) -> Result<bool> {
+    Ok(time > unix_time()?.as_secs() + MAX_FUTURE.as_secs())
+}
+
+fn is_any_far_ahead(time: Option<u64>) -> Result<bool> {
+    time.map_or(Ok(false), is_far_ahead)
 }
 
 fn parse_app_tag(tag: &[String]) -> Result<Tag> {

@@ -73,6 +73,9 @@ messages until then, also after a restart:
    when a relay is connected and again before each attempt to resend.
 3. `record_nostr_message_accepted` removes the message once a relay has accepted its event.
 
+- **Shared relay:** sender and recipient must share a relay. The queue does not know which relays a
+  recipient reads, so a message also leaves the queue if only another relay accepted it. Publish each
+  event to every connected relay.
 - **New events:** if no relay accepts an event for an hour, the message moves to a new event, because
   recipients may no longer find the old one. `replaces_event_id` names the event that the app should
   stop publishing. Recipients that get both see the message once.
@@ -103,8 +106,8 @@ leaves out the one-time prekey, which only the first of them could use.
   are forward secret as usual.
 - **Maintenance:** call `perform_key_maintenance` at startup and at least daily. Keys are rotated
   and deleted only when it runs.
-- **Republishing:** publish a new bundle when maintenance reports a rotated signed or Kyber prekey,
-  or when a received message has `pre_key_consumed` set (its sender used a bundle from lotl 0.3.0).
+- **Republishing:** announce a new bundle when `nostr_bundle_state` returns `NeedsReplacing`, because
+  a key was rotated or used up.
 - **Limit:** a session opened with a prekey that has since been deleted cannot be read.
   `receive_from_nostr` returns an error, but the sender is not told.
 
@@ -118,17 +121,29 @@ the version that the app requires, and that no newer announcement from the same 
 before. Relays can therefore not forge a withdrawal or bring back an old bundle. They can still hold
 back an announcement, and an old bundle is noticed only if its replacement was read on this device.
 
-Report accepted announcements with `record_nostr_announcement_accepted`. `is_nostr_bundle_current`
-then tells whether a new announcement is needed, even if the app stopped between rotating a key and
-publishing it.
+Every relay needs the latest announcement, also one that is added later or was out of reach:
+
+1. After key maintenance and after receiving messages, call `nostr_bundle_state`. If it returns
+   `NeedsReplacing`, call `announce_nostr_bundle`.
+2. For each connected relay, publish the event from `nostr_announcement_for_relay`, if there is one.
+   This is the same bundle or withdrawal for all relays.
+3. When a relay accepts it, call `record_nostr_announcement_accepted` with the URL of that relay.
+
+A withdrawn bundle stays withdrawn until the app calls `announce_nostr_bundle` again.
 
 ### Subscriptions
 
-Use `nostr_subscription_start` as the `since` value of a message subscription, and call
-`record_nostr_sync` with the time at which it was opened once a relay has delivered all stored
-events. The start lies `NOSTR_TIMESTAMP_JITTER` before the last sync, because public timestamps are
-moved into the past. Relays therefore deliver some events twice; repeats are reported as
-`AlreadyProcessed`.
+Every relay has its own start, because a message may be stored on only one of them. Use
+`nostr_subscription_start` as the `since` value of a message subscription on a relay, and call
+`record_nostr_sync` with the time at which it was opened once that relay has delivered all stored
+events. `None` means that the app must ask for everything.
+
+- **Repeats:** the start lies `NOSTR_TIMESTAMP_JITTER` before the last sync, because public timestamps
+  are moved into the past. Relays therefore deliver some events twice. Repeats never return a message
+  again: they are reported as `AlreadyProcessed`, or as an error if they are older than 30 days.
+- **Limits of relays:** most relays deliver only the newest events, for example 500. Pass the events to
+  a `NostrHistoryPager`, which returns the `until` value for the next request, or `None` when the relay
+  has delivered everything. Only then call `record_nostr_sync`, with the time of the first request.
 
 ## Development Workflow
 
