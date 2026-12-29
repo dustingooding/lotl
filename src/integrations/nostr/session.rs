@@ -195,6 +195,10 @@ impl Lotl {
         };
         self.record_processed(&event.id.to_hex())?;
         self.record_processed(&payload_hash)?;
+        if message.pre_key_consumed {
+            let conn = self.connection();
+            storage::mark_one_time_pre_key_used(&conn.lock().unwrap())?;
+        }
         savepoint.commit()?;
         Ok(NostrUnwrapResult::Message(message))
     }
@@ -411,7 +415,7 @@ impl VerifiedBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Config;
+    use crate::{Config, NostrBundleState};
 
     #[tokio::test]
     async fn sender_cannot_open_a_session_in_a_contacts_name() {
@@ -464,6 +468,39 @@ mod tests {
 
             assert!(message.sent_at_ms <= unix_time().unwrap().as_millis() as u64);
             assert_eq!(message.sent_at_ms == claimed, is_kept);
+        }
+    }
+
+    #[tokio::test]
+    async fn used_one_time_prekey_makes_a_new_bundle_necessary_unless_it_was_withdrawn() {
+        for is_withdrawn in [false, true] {
+            let config = NostrConfig::default();
+            let in_memory = || Config { db_path: ":memory:".to_string(), ..Default::default() };
+            let mut alice = Lotl::new(in_memory()).await.unwrap();
+            let mut bob = Lotl::new(in_memory()).await.unwrap();
+            let bundle = wire::encode(&NostrBundle {
+                binding: NostrIdentityBinding::create(&bob.local_identity().unwrap(), &config)
+                    .unwrap(),
+                prekey_bundle: bob.generate_prekey_bundle().await.unwrap(),
+            });
+            let fingerprint =
+                alice.process_nostr_bundle(&bundle.unwrap(), None, &config).await.unwrap();
+            let event = alice.wrap_for_nostr(&fingerprint, b"hello", &config).await.unwrap();
+            bob.announce_nostr_bundle(&[], &config).await.unwrap();
+            if is_withdrawn {
+                bob.withdraw_nostr_bundle(&[], &config).unwrap();
+            }
+
+            bob.receive_from_nostr(&event, &config).await.unwrap();
+
+            let state = bob.nostr_bundle_state(&config).unwrap();
+            if is_withdrawn {
+                assert_eq!(state, NostrBundleState::Withdrawn);
+            } else {
+                assert_eq!(state, NostrBundleState::NeedsReplacing);
+                bob.announce_nostr_bundle(&[], &config).await.unwrap();
+                assert_eq!(bob.nostr_bundle_state(&config).unwrap(), NostrBundleState::Current);
+            }
         }
     }
 

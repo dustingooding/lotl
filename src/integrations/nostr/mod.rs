@@ -14,6 +14,7 @@ mod envelope;
 pub mod identity;
 mod queue;
 mod queue_storage;
+mod relay;
 mod savepoint;
 mod session;
 pub mod storage;
@@ -27,8 +28,10 @@ pub use queue::NOSTR_MAX_QUEUED_LENGTH;
 pub use storage::{
     get_fingerprint_by_nostr_pubkey, get_nostr_pubkey, init_nostr_tables, store_nostr_identity,
 };
+pub use sync::NostrHistoryPager;
 pub use types::{
-    NostrAnnouncement, NostrBundleAnnouncement, NostrBundleInfo, NostrConfig, NostrDecryptResult,
-    NostrFailedMessage, NostrKeys, NostrOutgoingEvent, NostrPublishedBundle, NostrQueueUpdate,
-    NostrQueuedMessage, NostrReceiveResult, NostrUnwrapResult, NostrVersionRequirement,
+    NostrAnnouncement, NostrBundleAnnouncement, NostrBundleInfo, NostrBundleState, NostrConfig,
+    NostrDecryptResult, NostrFailedMessage, NostrKeys, NostrOutgoingEvent, NostrPublishedBundle,
+    NostrQueueUpdate, NostrQueuedMessage, NostrReceiveResult, NostrUnwrapResult,
+    NostrVersionRequirement,
 };

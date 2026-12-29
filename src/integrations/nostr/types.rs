@@ -44,6 +44,19 @@ pub struct NostrBundleAnnouncement {
     pub bundle: NostrBundleInfo,
 }
 
+/// Whether others can open sessions from the bundle that we announced last
+#[cfg(feature = "nostr")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NostrBundleState {
+    NeverAnnounced,
+    /// Holds our newest keys. Some relays may not have it yet.
+    Current,
+    /// Holds a key that was rotated or used up, so the app should announce a new bundle
+    NeedsReplacing,
+    /// The app must not announce a new bundle by itself, because the user withdrew the last one
+    Withdrawn,
+}
+
 /// Oldest app version whose bundles the app can use
 #[cfg(feature = "nostr")]
 #[derive(Debug, Clone)]
@@ -101,8 +114,8 @@ pub struct NostrDecryptResult {
     pub plaintext: Vec<u8>,
     /// Whether the sender used a bundle that holds a one-time prekey, which works only once
     ///
-    /// Only lotl 0.3.0 and older publish such bundles. If this is `true`, publish a new bundle to
-    /// replace it.
+    /// Only lotl 0.3.0 and older publish such bundles. To find out whether a new one is needed, use
+    /// [`nostr_bundle_state`](crate::Lotl::nostr_bundle_state), which respects a withdrawal.
     pub pre_key_consumed: bool,
     pub is_new_contact: bool,
     /// Whether the message could have opened a session, because the sender had no reply from us yet

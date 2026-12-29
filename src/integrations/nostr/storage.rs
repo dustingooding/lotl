@@ -14,10 +14,10 @@ use std::time::Duration;
 
 /// How long processed event IDs are remembered
 ///
-/// Must exceed the time that relays keep redelivering events, which is at least
-/// [`NOSTR_TIMESTAMP_JITTER`](super::NOSTR_TIMESTAMP_JITTER). Must also exceed the lifetime of a
-/// signed prekey (about 14 days). Until that key is deleted, a message that opened a since-deleted
-/// session would decrypt again.
+/// Must exceed [`NOSTR_TIMESTAMP_JITTER`](super::NOSTR_TIMESTAMP_JITTER). A relay may deliver an
+/// event again later than that, but its message no longer decrypts: the session has used up the
+/// key. If the session was deleted, a message that opened it would decrypt again as long as its
+/// signed prekey exists, so [`record_processed_event`] keeps events that are newer than that key.
 #[cfg(feature = "nostr")]
 const PROCESSED_EVENT_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -43,9 +43,10 @@ pub(crate) struct AnnouncementRecord {
 /// cleaned up when contacts are deleted. Also creates these tables:
 /// - nostr_processed_events detects redelivered events
 /// - nostr_bundle_announcements holds the latest announcement from each author
-/// - nostr_own_bundles holds which of our keys were announced last
+/// - nostr_own_announcements holds our latest announcement and which keys it contains
+/// - nostr_relay_announcements holds which of our announcements each relay accepted last
 /// - nostr_accepted_announcements holds the date of our last announcement that a relay accepted
-/// - nostr_message_sync holds the time of the last sync
+/// - nostr_relay_syncs holds the time of the last sync with each relay
 ///
 /// # Arguments
 /// * `conn` - SQLite database connection
@@ -97,13 +98,24 @@ pub fn init_nostr_tables(conn: &Connection) -> Result<()> {
     )?;
 
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS nostr_own_bundles (
+        "CREATE TABLE IF NOT EXISTS nostr_own_announcements (
             bundle_tag TEXT PRIMARY KEY,
             author TEXT NOT NULL,
             event_id TEXT NOT NULL,
-            signed_pre_key_id INTEGER NOT NULL,
-            kyber_pre_key_id INTEGER NOT NULL,
-            is_accepted INTEGER NOT NULL DEFAULT 0
+            event_json TEXT,
+            signed_pre_key_id INTEGER,
+            kyber_pre_key_id INTEGER,
+            one_time_pre_key_used INTEGER NOT NULL DEFAULT 0
+        )",
+        [],
+    )?;
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS nostr_relay_announcements (
+            bundle_tag TEXT NOT NULL,
+            relay TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            PRIMARY KEY (bundle_tag, relay)
         )",
         [],
     )?;
@@ -119,14 +131,39 @@ pub fn init_nostr_tables(conn: &Connection) -> Result<()> {
     )?;
 
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS nostr_message_sync (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
+        "CREATE TABLE IF NOT EXISTS nostr_relay_syncs (
+            relay TEXT PRIMARY KEY,
             synced_at INTEGER NOT NULL
         )",
         [],
     )?;
 
+    migrate_from_single_relay(conn)?;
     queue_storage::init_queue_table(conn)
+}
+
+/// Replaces the tables from 0.5, which did not distinguish relays
+///
+/// The old sync time is dropped, because nobody knows which relay it belongs to. Announced bundles
+/// are kept without their event, which was not stored, so they have to be announced again.
+#[cfg(feature = "nostr")]
+fn migrate_from_single_relay(conn: &Connection) -> Result<()> {
+    let has_old_bundles = conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nostr_own_bundles'")?
+        .exists([])?;
+    if has_old_bundles {
+        conn.execute(
+            "INSERT OR IGNORE INTO nostr_own_announcements
+             (bundle_tag, author, event_id, signed_pre_key_id, kyber_pre_key_id)
+             SELECT bundle_tag, author, event_id, signed_pre_key_id, kyber_pre_key_id
+             FROM nostr_own_bundles",
+            [],
+        )?;
+    }
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS nostr_own_bundles; DROP TABLE IF EXISTS nostr_message_sync",
+    )?;
+    Ok(())
 }
 
 /// Stores a Nostr identity mapping
@@ -234,7 +271,9 @@ pub(crate) fn is_event_processed(conn: &Connection, event_id: &str) -> Result<bo
 pub(crate) fn record_processed_event(conn: &Connection, event_id: &str, now: u64) -> Result<()> {
     let oldest_kept = now.saturating_sub(PROCESSED_EVENT_RETENTION.as_secs());
     conn.execute(
-        "DELETE FROM nostr_processed_events WHERE processed_at < ?1",
+        "DELETE FROM nostr_processed_events WHERE processed_at < MIN(
+             ?1, COALESCE((SELECT MIN(created_at) FROM signed_pre_keys), ?1)
+         )",
         [oldest_kept as i64],
     )?;
     conn.execute(
@@ -292,47 +331,131 @@ pub(crate) fn record_announcement(
     Ok(())
 }
 
-/// Remembers which keys our latest announcement holds, which no relay has accepted yet
+/// Our latest announcement, which every relay needs
 #[cfg(feature = "nostr")]
-pub(crate) fn store_own_bundle(
+pub(crate) struct OwnAnnouncement {
+    pub event_id: String,
+    /// Missing if the bundle was announced with 0.5
+    pub event_json: Option<String>,
+    pub keys: AnnouncedKeys,
+}
+
+#[cfg(feature = "nostr")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnnouncedKeys {
+    Newest,
+    Outdated,
+    /// The announcement withdraws the bundle
+    None,
+}
+
+/// Remembers our latest announcement
+///
+/// # Arguments
+/// * `bundle` - The announced bundle, or `None` if the announcement withdraws it
+#[cfg(feature = "nostr")]
+pub(crate) fn store_own_announcement(
     conn: &Connection,
     bundle_tag: &str,
     announcement: &AnnouncementRecord,
-    bundle: &NostrBundleInfo,
+    event_json: &str,
+    bundle: Option<&NostrBundleInfo>,
 ) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO nostr_own_bundles
-         (bundle_tag, author, event_id, signed_pre_key_id, kyber_pre_key_id)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR REPLACE INTO nostr_own_announcements
+         (bundle_tag, author, event_id, event_json, signed_pre_key_id, kyber_pre_key_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         rusqlite::params![
             bundle_tag,
             announcement.author,
             announcement.event_id,
-            bundle.signed_pre_key_id,
-            bundle.kyber_pre_key_id
+            event_json,
+            bundle.map(|bundle| bundle.signed_pre_key_id),
+            bundle.map(|bundle| bundle.kyber_pre_key_id)
         ],
     )?;
     Ok(())
 }
 
-/// Forgets our latest announcement, because it was withdrawn
+/// Replaces the event of our latest announcement by one that says the same
 #[cfg(feature = "nostr")]
-pub(crate) fn delete_own_bundle(conn: &Connection, bundle_tag: &str) -> Result<()> {
-    conn.execute("DELETE FROM nostr_own_bundles WHERE bundle_tag = ?1", [bundle_tag])?;
+pub(crate) fn replace_own_event(
+    conn: &Connection,
+    bundle_tag: &str,
+    event_id: &str,
+    event_json: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE nostr_own_announcements SET event_id = ?2, event_json = ?3 WHERE bundle_tag = ?1",
+        [bundle_tag, event_id, event_json],
+    )?;
+    Ok(())
+}
+
+/// Retrieves our latest announcement, unless it belongs to an earlier identity
+#[cfg(feature = "nostr")]
+pub(crate) fn get_own_announcement(
+    conn: &Connection,
+    bundle_tag: &str,
+    author: &str,
+) -> Result<Option<OwnAnnouncement>> {
+    let announcement = conn
+        .query_row(
+            "SELECT event_id, event_json, signed_pre_key_id IS NULL,
+                    signed_pre_key_id = (SELECT MAX(id) FROM signed_pre_keys)
+                    AND kyber_pre_key_id = (SELECT MAX(id) FROM kyber_pre_keys)
+                    AND NOT one_time_pre_key_used
+             FROM nostr_own_announcements WHERE bundle_tag = ?1 AND author = ?2",
+            [bundle_tag, author],
+            |row| {
+                let keys = if row.get(2)? {
+                    AnnouncedKeys::None
+                } else if row.get::<_, Option<bool>>(3)?.unwrap_or(false) {
+                    AnnouncedKeys::Newest
+                } else {
+                    AnnouncedKeys::Outdated
+                };
+                Ok(OwnAnnouncement { event_id: row.get(0)?, event_json: row.get(1)?, keys })
+            },
+        )
+        .optional()?;
+    Ok(announcement)
+}
+
+/// Remembers that a contact used up a one-time prekey, so the bundle must be replaced
+#[cfg(feature = "nostr")]
+pub(crate) fn mark_one_time_pre_key_used(conn: &Connection) -> Result<()> {
+    conn.execute("UPDATE nostr_own_announcements SET one_time_pre_key_used = 1", [])?;
     Ok(())
 }
 
 /// Records that a relay holds an announcement. Does nothing if it is not our latest one.
 #[cfg(feature = "nostr")]
-pub(crate) fn record_announcement_accepted(conn: &Connection, event_id: &str) -> Result<()> {
+pub(crate) fn record_announcement_accepted(
+    conn: &Connection,
+    relay: &str,
+    event_id: &str,
+) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO nostr_accepted_announcements (bundle_tag, author, created_at)
          SELECT bundle_tag, author, created_at FROM nostr_bundle_announcements
          WHERE event_id = ?1",
         [event_id],
     )?;
-    conn.execute("UPDATE nostr_own_bundles SET is_accepted = 1 WHERE event_id = ?1", [event_id])?;
+    conn.execute(
+        "INSERT OR REPLACE INTO nostr_relay_announcements (bundle_tag, relay, event_id)
+         SELECT bundle_tag, ?1, event_id FROM nostr_own_announcements WHERE event_id = ?2",
+        [relay, event_id],
+    )?;
     Ok(())
+}
+
+/// Checks whether [`record_announcement_accepted`] was called for an event and a relay
+#[cfg(feature = "nostr")]
+pub(crate) fn has_relay_accepted(conn: &Connection, relay: &str, event_id: &str) -> Result<bool> {
+    let mut stmt =
+        conn.prepare("SELECT 1 FROM nostr_relay_announcements WHERE relay = ?1 AND event_id = ?2")?;
+    Ok(stmt.exists([relay, event_id])?)
 }
 
 /// Retrieves the date of the last announcement passed to [`record_announcement_accepted`]
@@ -353,37 +476,23 @@ pub(crate) fn get_accepted_announcement_time(
     Ok(created_at)
 }
 
-/// Checks whether a relay accepted a bundle that holds our newest keys
+/// Stores the time of the last sync with a relay, in seconds since the Unix epoch
 #[cfg(feature = "nostr")]
-pub(crate) fn is_own_bundle_current(
-    conn: &Connection,
-    bundle_tag: &str,
-    author: &str,
-) -> Result<bool> {
-    let mut stmt = conn.prepare(
-        "SELECT 1 FROM nostr_own_bundles
-         WHERE bundle_tag = ?1 AND author = ?2 AND is_accepted = 1
-           AND signed_pre_key_id = (SELECT MAX(id) FROM signed_pre_keys)
-           AND kyber_pre_key_id = (SELECT MAX(id) FROM kyber_pre_keys)",
-    )?;
-    Ok(stmt.exists([bundle_tag, author])?)
-}
-
-/// Stores the time of the last sync, in seconds since the Unix epoch
-#[cfg(feature = "nostr")]
-pub(crate) fn store_sync_time(conn: &Connection, synced_at: u64) -> Result<()> {
+pub(crate) fn store_sync_time(conn: &Connection, relay: &str, synced_at: u64) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO nostr_message_sync (id, synced_at) VALUES (1, ?1)",
-        [synced_at],
+        "INSERT OR REPLACE INTO nostr_relay_syncs (relay, synced_at) VALUES (?1, ?2)",
+        rusqlite::params![relay, synced_at],
     )?;
     Ok(())
 }
 
 /// Retrieves the time stored by [`store_sync_time`]
 #[cfg(feature = "nostr")]
-pub(crate) fn get_sync_time(conn: &Connection) -> Result<Option<u64>> {
+pub(crate) fn get_sync_time(conn: &Connection, relay: &str) -> Result<Option<u64>> {
     let synced_at = conn
-        .query_row("SELECT synced_at FROM nostr_message_sync WHERE id = 1", [], |row| row.get(0))
+        .query_row("SELECT synced_at FROM nostr_relay_syncs WHERE relay = ?1", [relay], |row| {
+            row.get(0)
+        })
         .optional()?;
     Ok(synced_at)
 }
@@ -391,6 +500,7 @@ pub(crate) fn get_sync_time(conn: &Connection) -> Result<Option<u64>> {
 #[cfg(all(test, feature = "nostr"))]
 mod tests {
     use super::*;
+    use crate::signal_storage::SqliteSignedPreKeyStore;
 
     fn setup_test_db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
@@ -407,6 +517,7 @@ mod tests {
         )
         .unwrap();
 
+        SqliteSignedPreKeyStore::create_tables(&conn).unwrap();
         init_nostr_tables(&conn).unwrap();
         conn
     }

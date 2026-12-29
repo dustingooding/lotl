@@ -112,6 +112,9 @@ impl Lotl {
 
     /// Records that a relay has accepted an event, and removes its message from the queue
     ///
+    /// One relay is enough, also if the recipient does not read from it. The app must make sure
+    /// that sender and recipient share a relay.
+    ///
     /// # Returns
     /// The message, or `None` if no queued message is in this event. This includes an event that
     /// was replaced: its recipient may have missed it, so the new one must still be published.
